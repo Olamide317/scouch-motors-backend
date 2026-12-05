@@ -2,15 +2,16 @@ import "dotenv/config";
 import app from "./app.js";
 import connectDB from "./config/db.js";
 
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = "0.0.0.0";
 
 const startServer = async () => {
   try {
     await connectDB();
 
-    const server = app.listen(PORT, () => {
+    const server = app.listen(PORT, HOST, () => {
       console.log(
-        `Scouch Motors API running on port ${PORT}`
+        `Scouch Motors API running on http://${HOST}:${PORT}`
       );
     });
 

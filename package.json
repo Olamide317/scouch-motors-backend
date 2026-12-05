@@ -6,7 +6,9 @@
   "type": "module",
   "scripts": {
     "start": "node src/server.js",
-    "dev": "nodemon src/server.js"
+    "dev": "nodemon src/server.js",
+    "build": "node -e \"import('./src/app.js').then(() => console.log('Build check passed: src/app.js loaded'))\"",
+    "lint": "find src -name '*.js' -exec sh -c 'for f; do node --check \"$f\" || exit 1; done' sh {} +"
   },
   "keywords": [
     "scouch-motors",
@@ -17,7 +19,7 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "bcrypt": "^6.0.0",
+    "bcryptjs": "^3.0.3",
     "cors": "^2.8.6",
     "dotenv": "^18.0.9",
     "express": "^5.3.0",

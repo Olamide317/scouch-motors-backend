@@ -107,7 +107,7 @@ export async function verifyAndRecordTestPayment(reference) {
       },
     },
     {
-      new: true,
+      returnDocument: "after",
       runValidators: true,
     }
   );

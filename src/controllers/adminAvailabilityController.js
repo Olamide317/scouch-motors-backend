@@ -112,7 +112,7 @@ export const createAvailabilityBlock = async (req, res) => {
           },
           {
             session,
-            new: true,
+            returnDocument: "after",
           }
         ).select("_id");
 
@@ -325,7 +325,7 @@ export const deactivateAvailabilityBlock = async (req, res) => {
         },
       },
       {
-        new: true,
+        returnDocument: "after",
         runValidators: true,
       }
     );

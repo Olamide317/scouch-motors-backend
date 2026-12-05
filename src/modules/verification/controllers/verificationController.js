@@ -449,7 +449,7 @@ export const runSandboxVerification = async (req, res) => {
         $set: { status: "processing" },
         $inc: { stateVersion: 1 },
       },
-      { new: true, runValidators: true }
+      { returnDocument: "after", runValidators: true }
     );
 
     if (!claimed) {

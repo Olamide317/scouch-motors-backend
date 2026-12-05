@@ -110,7 +110,7 @@ export const acquireCheckoutLock = async ({
           },
           {
             session,
-            new: true,
+            returnDocument: "after",
           }
         ).select("_id");
 
@@ -295,7 +295,7 @@ export const releaseCheckoutLock = async ({
       },
     },
     {
-      new: true,
+      returnDocument: "after",
       runValidators: true,
     }
   );

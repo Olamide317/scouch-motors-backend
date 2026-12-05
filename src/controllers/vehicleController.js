@@ -547,7 +547,7 @@ export const activateVehicle = async (req, res) => {
         $set: { isActive: true },
       },
       {
-        new: true,
+        returnDocument: "after",
         runValidators: true,
       },
     );

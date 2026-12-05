@@ -151,7 +151,7 @@ export async function transitionSessionLifecycle({
           },
           update,
           {
-            new: true,
+            returnDocument: "after",
             runValidators: true,
             session: mongoSession,
           }

@@ -6,7 +6,7 @@ import generateToken from "../utils/generateToken.js";
 
 export const registerUser = async (req, res) => {
   try {
-    const { firstName, lastName, email, phone, password } = req.body;
+    const { firstName, lastName, email, phone, password } = req.body ?? {};
 
     // 1. Validate required fields and types
     const fields = { firstName, lastName, email, phone, password };

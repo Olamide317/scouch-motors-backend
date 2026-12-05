@@ -1,5 +1,10 @@
 import { Readable } from "node:stream";
 
+import {
+  queueVehicleImageCleanupJob,
+  activateVehicleImageCleanupJob,
+} from "../services/vehicleImageCleanupService.js";
+
 import Vehicle from "../models/Vehicle.js";
 import cloudinary from "../config/cloudinary.js";
 
@@ -201,7 +206,7 @@ export async function setVehicleCoverImage(req, res) {
     const updatedVehicle = await Vehicle.findOneAndUpdate(
       { _id: id, images: currentImages },
       { $set: { images: reorderedImages } },
-      { new: true, runValidators: true },
+      { returnDocument: "after", runValidators: true },
     ).select("images");
 
     if (!updatedVehicle) {
@@ -266,7 +271,9 @@ export async function deleteVehicleImage(req, res) {
       });
     }
 
-    const remainingImages = currentImages.filter((image) => image !== url);
+    const remainingImages = currentImages.filter(
+      (image) => image !== url,
+    );
 
     // Do not leave an active public listing without photos.
     if (vehicle.isActive && remainingImages.length === 0) {
@@ -286,7 +293,19 @@ export async function deleteVehicleImage(req, res) {
         publicId: asset.publicId,
       }));
 
-    // The image array must still match the one we read.
+    // Persist the cleanup job before removing the image reference.
+    // If job creation fails, the vehicle image remains untouched.
+    let cleanupJob = null;
+
+    if (managedAsset) {
+      cleanupJob = await queueVehicleImageCleanupJob({
+        vehicleId: id,
+        imageUrl: url,
+        publicId: managedAsset.publicId,
+      });
+    }
+
+    // The image array must still match the one we originally read.
     // This protects against concurrent cover or upload changes.
     const updated = await Vehicle.findOneAndUpdate(
       {
@@ -301,12 +320,14 @@ export async function deleteVehicleImage(req, res) {
         },
       },
       {
-        new: true,
+        returnDocument: "after",
         runValidators: true,
       },
     ).select("images");
 
     if (!updated) {
+      // Leave the job queued. Stale-job recovery will determine
+      // whether the image is still referenced before taking action.
       return res.status(409).json({
         success: false,
         message: "Vehicle images changed. Refresh and try again.",
@@ -315,41 +336,36 @@ export async function deleteVehicleImage(req, res) {
 
     let cleanupStatus = "not_managed";
 
-    if (managedAsset) {
-      cleanupStatus = "needs_attention";
-
-      const publicId = managedAsset.publicId;
-      const expectedPrefix = `scouch-motors/vehicles/${id}/`;
-
-      if (typeof publicId === "string" && publicId.startsWith(expectedPrefix)) {
+    if (cleanupJob) {
+      if (cleanupJob.status === "completed") {
+        cleanupStatus = "deleted";
+      } else {
         try {
-          const result = await cloudinary.uploader.destroy(publicId, {
-            resource_type: "image",
-            invalidate: true,
-          });
-
-          if (result?.result === "ok" || result?.result === "not found") {
-            cleanupStatus = "deleted";
+          if (cleanupJob.status === "queued") {
+            await activateVehicleImageCleanupJob(cleanupJob._id);
           }
-        } catch (cleanupError) {
-          console.error("Cloudinary cleanup failed:", cleanupError);
-        }
-      }
 
-      if (cleanupStatus === "needs_attention") {
-        console.error("Manual image cleanup required:", {
-          vehicleId: id,
-          publicId,
-        });
+          cleanupStatus = "queued";
+        } catch (cleanupError) {
+          // The image has already been removed from MongoDB.
+          // Stale queued-job recovery will handle this case.
+          console.error(
+            "Unable to activate Cloudinary cleanup job:",
+            cleanupError,
+          );
+
+          cleanupStatus = "queued";
+        }
       }
     }
 
     const messages = {
-      deleted: "Image removed from the listing and Cloudinary.",
+      deleted:
+        "Image removed. Its Cloudinary asset was already cleaned up.",
       not_managed:
         "Image removed from the listing. Its external source was not deleted.",
-      needs_attention:
-        "Image removed from the listing, but Cloudinary cleanup requires attention.",
+      queued:
+        "Image removed from the listing. Cloudinary cleanup has been queued.",
     };
 
     return res.status(200).json({

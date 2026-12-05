@@ -152,7 +152,7 @@ export async function updateContactEnquiryStatus(req, res) {
     const enquiry = await ContactEnquiry.findByIdAndUpdate(
       id,
       { $set: { status } },
-      { new: true, runValidators: true },
+      { returnDocument: "after", runValidators: true },
     );
 
     if (!enquiry) {

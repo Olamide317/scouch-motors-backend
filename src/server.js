@@ -3,17 +3,24 @@ import app from "./app.js";
 import connectDB from "./config/db.js";
 import { startVehicleImageCleanupWorker } from "./services/vehicleImageCleanupService.js";
 
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = "0.0.0.0";
 
 const startServer = async () => {
   try {
-    await connectDB();
+    const dbConnected = await connectDB();
 
-    // Start background Cloudinary image cleanup.
-    startVehicleImageCleanupWorker();
+    // Start background Cloudinary image cleanup only when MongoDB is connected.
+    if (dbConnected) {
+      startVehicleImageCleanupWorker();
+    } else {
+      console.warn(
+        "[AI Studio] Skipping vehicle image cleanup worker while MongoDB is offline."
+      );
+    }
 
-    const server = app.listen(PORT, () => {
-      console.log(`Scouch Motors API running on port ${PORT}`);
+    const server = app.listen(PORT, HOST, () => {
+      console.log(`Scouch Motors API running on http://${HOST}:${PORT}`);
     });
 
     server.on("error", (error) => {

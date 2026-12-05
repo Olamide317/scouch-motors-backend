@@ -1,0 +1,5 @@
+{
+  "name": "Scouch Motors Backend",
+  "description": "Backend REST API for Scouch Motors car rental, bookings, payments, and identity verification.",
+  "requestFramePermissions": []
+}

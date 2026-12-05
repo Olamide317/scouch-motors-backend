@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import mongoose from "mongoose";
 
 import Vehicle from "../models/Vehicle.js";
 import VehicleImageCleanupJob from "../models/VehicleImageCleanupJob.js";
@@ -450,7 +451,7 @@ async function processCleanupJob(job) {
 }
 
 export async function runVehicleImageCleanupWorker() {
-  if (workerIsRunning) {
+  if (workerIsRunning || mongoose.connection.readyState !== 1) {
     return;
   }
 

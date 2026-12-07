@@ -108,6 +108,82 @@ const paymentSchema = new Schema(
       type: Date,
       default: null,
     },
+
+    // Checkout lock associated with this payment attempt (optional for legacy records).
+    checkoutLock: {
+      type: Schema.Types.ObjectId,
+      ref: "CheckoutLock",
+      default: null,
+      immutable: true,
+    },
+
+    // Exact lockToken held when this payment attempt was initialized so a late
+    // payment cannot accidentally convert a newer lock attempt on the same booking.
+    checkoutLockToken: {
+      type: String,
+      trim: true,
+      default: null,
+      immutable: true,
+    },
+
+    // Settlement outcome once a verified payment is processed against the booking.
+    settlementStatus: {
+      type: String,
+      enum: ["unsettled", "confirmed", "reconciliation_required"],
+      default: "unsettled",
+    },
+
+    settledAt: {
+      type: Date,
+      default: null,
+    },
+
+    // Explicit audit fields when a verified payment cannot safely confirm a booking.
+    reconciliationStatus: {
+      type: String,
+      enum: ["none", "required"],
+      default: "none",
+    },
+
+    reconciliationReason: {
+      type: String,
+      trim: true,
+      maxlength: 200,
+      default: "",
+    },
+
+    reconciliationRecordedAt: {
+      type: Date,
+      default: null,
+    },
+
+    reconciliationContext: {
+      type: new Schema(
+        {
+          lockId: {
+            type: Schema.Types.ObjectId,
+            ref: "CheckoutLock",
+            default: null,
+          },
+          lockStatus: {
+            type: String,
+            trim: true,
+            default: null,
+          },
+          lockExpiresAt: {
+            type: Date,
+            default: null,
+          },
+          bookingStatus: {
+            type: String,
+            trim: true,
+            default: null,
+          },
+        },
+        { _id: false },
+      ),
+      default: null,
+    },
   },
   {
     timestamps: true,
@@ -124,6 +200,18 @@ paymentSchema.index({
 paymentSchema.index({
   customer: 1,
   createdAt: -1,
+});
+
+// Lookup unresolved or successful payments by status and booking.
+paymentSchema.index({
+  status: 1,
+  booking: 1,
+});
+
+// Admin lookup for payments requiring reconciliation.
+paymentSchema.index({
+  reconciliationStatus: 1,
+  reconciliationRecordedAt: -1,
 });
 
 // Prevent multiple unfinished payment attempts

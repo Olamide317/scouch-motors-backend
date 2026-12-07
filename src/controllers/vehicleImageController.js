@@ -6,7 +6,7 @@ import {
 } from "../services/vehicleImageCleanupService.js";
 
 import Vehicle from "../models/Vehicle.js";
-import cloudinary from "../config/cloudinary.js";
+import cloudinary, { isCloudinaryConfigured } from "../config/cloudinary.js";
 
 // Check actual file signatures instead of
 // trusting the uploaded MIME type alone.
@@ -72,6 +72,13 @@ export async function uploadVehicleImage(req, res) {
     return res.status(400).json({
       success: false,
       message: "Invalid image file.",
+    });
+  }
+
+  if (!isCloudinaryConfigured) {
+    return res.status(503).json({
+      success: false,
+      message: "Image storage service is currently unavailable.",
     });
   }
 
@@ -247,6 +254,13 @@ export async function deleteVehicleImage(req, res) {
     return res.status(400).json({
       success: false,
       message: "A valid vehicle image URL is required.",
+    });
+  }
+
+  if (!isCloudinaryConfigured) {
+    return res.status(503).json({
+      success: false,
+      message: "Image storage service is currently unavailable.",
     });
   }
 

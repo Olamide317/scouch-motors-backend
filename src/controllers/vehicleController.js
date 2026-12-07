@@ -1,5 +1,22 @@
+import mongoose from "mongoose";
 import { StatusCodes } from "http-status-codes";
 import Vehicle from "../models/Vehicle.js";
+import Booking from "../models/Booking.js";
+import { findBlockingCheckoutConflict } from "../services/checkoutLockService.js";
+
+const AVAILABILITY_TRANSACTION_OPTIONS = {
+  readPreference: "primary",
+  readConcern: { level: "snapshot" },
+  writeConcern: { w: "majority" },
+};
+
+class VehicleAvailabilityError extends Error {
+  constructor(message, statusCode = 409) {
+    super(message);
+    this.name = "VehicleAvailabilityError";
+    this.statusCode = statusCode;
+  }
+}
 
 // Create a new vehicle.
 export const createVehicle = async (req, res) => {
@@ -466,6 +483,8 @@ export const updateVehicle = async (req, res) => {
 
 // Deactivate a vehicle listing.
 export const deactivateVehicle = async (req, res) => {
+  let session;
+
   try {
     const { id } = req.params;
 
@@ -477,47 +496,103 @@ export const deactivateVehicle = async (req, res) => {
       });
     }
 
-    // Find the vehicle.
-    const vehicle = await Vehicle.findById(id);
+    session = await mongoose.startSession();
 
-    if (!vehicle) {
-      return res.status(StatusCodes.NOT_FOUND).json({
-        success: false,
-        message: "Vehicle not found",
-      });
-    }
+    const result = await session.withTransaction(async () => {
+      // Bump availabilityRevision first on the active Vehicle document to
+      // serialize against concurrent checkout lock & availability-block txns.
+      const vehicle = await Vehicle.findOneAndUpdate(
+        { _id: id, isActive: true },
+        { $inc: { availabilityRevision: 1 } },
+        { session, returnDocument: "after" },
+      );
 
-    // Check if the vehicle is already deactivated.
-    if (!vehicle.isActive) {
+      if (!vehicle) {
+        const existing = await Vehicle.findById(id)
+          .select("isActive")
+          .session(session)
+          .lean();
+
+        if (!existing) {
+          throw new VehicleAvailabilityError("Vehicle not found", 404);
+        }
+
+        return { alreadyDeactivated: true };
+      }
+
+      const now = new Date();
+
+      const [lockConflict, activeBooking] = await Promise.all([
+        findBlockingCheckoutConflict({
+          vehicleId: id,
+          now,
+          session,
+        }),
+        Booking.exists({
+          vehicle: id,
+          status: { $in: ["confirmed", "in_progress"] },
+          "rentalPeriod.returnAt": { $gt: now },
+        }).session(session),
+      ]);
+
+      if (lockConflict.blocked) {
+        throw new VehicleAvailabilityError(
+          lockConflict.reason === "unresolved_payment_hold"
+            ? "Cannot deactivate vehicle while an unresolved payment hold exists"
+            : "Cannot deactivate vehicle while an active checkout lock exists",
+          409,
+        );
+      }
+
+      if (activeBooking) {
+        throw new VehicleAvailabilityError(
+          "Cannot deactivate vehicle with active or upcoming confirmed bookings",
+          409,
+        );
+      }
+
+      vehicle.isActive = false;
+      await vehicle.save({ session });
+
+      return { alreadyDeactivated: false, vehicle };
+    }, AVAILABILITY_TRANSACTION_OPTIONS);
+
+    if (result.alreadyDeactivated) {
       return res.status(StatusCodes.OK).json({
         success: true,
         message: "Vehicle is already deactivated",
       });
     }
 
-    // Deactivate the vehicle.
-    vehicle.isActive = false;
-
-    await vehicle.save();
-
     return res.status(StatusCodes.OK).json({
       success: true,
       message: "Vehicle deactivated successfully",
       vehicle: {
-        id: vehicle._id,
-        brand: vehicle.brand,
-        model: vehicle.model,
-        isActive: vehicle.isActive,
-        operationalStatus: vehicle.operationalStatus,
+        id: result.vehicle._id,
+        brand: result.vehicle.brand,
+        model: result.vehicle.model,
+        isActive: result.vehicle.isActive,
+        operationalStatus: result.vehicle.operationalStatus,
       },
     });
   } catch (error) {
+    if (error instanceof VehicleAvailabilityError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+
     console.error("Deactivate vehicle error:", error);
 
     return res.status(StatusCodes.INTERNAL_SERVER_ERROR).json({
       success: false,
       message: "Unable to deactivate vehicle",
     });
+  } finally {
+    if (session) {
+      await session.endSession();
+    }
   }
 };
 
@@ -614,6 +689,8 @@ export const activateVehicle = async (req, res) => {
 
 // Update a vehicle's operational status.
 export const updateVehicleStatus = async (req, res) => {
+  let session;
+
   try {
     const { id } = req.params;
     const { operationalStatus } = req.body ?? {};
@@ -644,7 +721,79 @@ export const updateVehicleStatus = async (req, res) => {
       });
     }
 
-    // Find the vehicle.
+    // Moving away from "available" must serialize with checkout locks
+    // and check for active checkout holds or ongoing/upcoming bookings.
+    if (operationalStatus !== "available") {
+      session = await mongoose.startSession();
+
+      const result = await session.withTransaction(async () => {
+        const vehicle = await Vehicle.findOneAndUpdate(
+          { _id: id },
+          { $inc: { availabilityRevision: 1 } },
+          { session, returnDocument: "after" },
+        );
+
+        if (!vehicle) {
+          throw new VehicleAvailabilityError("Vehicle not found", 404);
+        }
+
+        if (vehicle.operationalStatus === operationalStatus) {
+          return { unchanged: true, vehicle };
+        }
+
+        const now = new Date();
+
+        const [lockConflict, activeBooking] = await Promise.all([
+          findBlockingCheckoutConflict({
+            vehicleId: id,
+            now,
+            session,
+          }),
+          Booking.exists({
+            vehicle: id,
+            status: { $in: ["confirmed", "in_progress"] },
+            "rentalPeriod.returnAt": { $gt: now },
+          }).session(session),
+        ]);
+
+        if (lockConflict.blocked) {
+          throw new VehicleAvailabilityError(
+            lockConflict.reason === "unresolved_payment_hold"
+              ? "Cannot change vehicle status while an unresolved payment hold exists"
+              : "Cannot change vehicle status while an active checkout lock exists",
+            409,
+          );
+        }
+
+        if (activeBooking) {
+          throw new VehicleAvailabilityError(
+            "Cannot change vehicle status with active or upcoming confirmed bookings",
+            409,
+          );
+        }
+
+        vehicle.operationalStatus = operationalStatus;
+        await vehicle.save({ session });
+
+        return { unchanged: false, vehicle };
+      }, AVAILABILITY_TRANSACTION_OPTIONS);
+
+      return res.status(StatusCodes.OK).json({
+        success: true,
+        message: result.unchanged
+          ? "Vehicle already has this operational status"
+          : "Vehicle operational status updated successfully",
+        vehicle: {
+          id: result.vehicle._id,
+          brand: result.vehicle.brand,
+          model: result.vehicle.model,
+          isActive: result.vehicle.isActive,
+          operationalStatus: result.vehicle.operationalStatus,
+        },
+      });
+    }
+
+    // Restoring a vehicle to "available".
     const vehicle = await Vehicle.findById(id);
 
     if (!vehicle) {
@@ -654,7 +803,6 @@ export const updateVehicleStatus = async (req, res) => {
       });
     }
 
-    // Check whether the status is already set.
     if (vehicle.operationalStatus === operationalStatus) {
       return res.status(StatusCodes.OK).json({
         success: true,
@@ -669,9 +817,7 @@ export const updateVehicleStatus = async (req, res) => {
       });
     }
 
-    // Update operational status.
     vehicle.operationalStatus = operationalStatus;
-
     await vehicle.save();
 
     return res.status(StatusCodes.OK).json({
@@ -686,12 +832,23 @@ export const updateVehicleStatus = async (req, res) => {
       },
     });
   } catch (error) {
+    if (error instanceof VehicleAvailabilityError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+
     console.error("Update vehicle status error:", error);
 
     return res.status(StatusCodes.INTERNAL_SERVER_ERROR).json({
       success: false,
       message: "Unable to update vehicle status",
     });
+  } finally {
+    if (session) {
+      await session.endSession();
+    }
   }
 };
 

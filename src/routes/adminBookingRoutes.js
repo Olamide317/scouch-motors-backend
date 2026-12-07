@@ -4,6 +4,7 @@ import {
   getAdminBookings,
   approveBooking,
   rejectBooking,
+  cancelAdminBooking,
 } from "../controllers/adminBookingController.js";
 
 import {
@@ -27,5 +28,8 @@ router.patch("/:id/approve", approveBooking);
 
 // Reject a request
 router.patch("/:id/reject", rejectBooking);
+
+// Cancel an unconfirmed booking without unresolved or completed payments
+router.patch("/:id/cancel", cancelAdminBooking);
 
 export default router;

@@ -3,7 +3,7 @@ import mongoose from "mongoose";
 
 import Vehicle from "../models/Vehicle.js";
 import VehicleImageCleanupJob from "../models/VehicleImageCleanupJob.js";
-import cloudinary from "../config/cloudinary.js";
+import cloudinary, { isCloudinaryConfigured } from "../config/cloudinary.js";
 
 const WORKER_INTERVAL_MS = 60 * 1000;
 const LEASE_DURATION_MS = 5 * 60 * 1000;
@@ -19,6 +19,7 @@ const STALE_QUEUE_BATCH_SIZE = 20;
 
 let workerTimer = null;
 let workerIsRunning = false;
+let loggedCloudinaryPause = false;
 
 function getExpectedPublicIdPrefix(vehicleId) {
   return `scouch-motors/vehicles/${vehicleId}/`;
@@ -52,6 +53,12 @@ export async function queueVehicleImageCleanupJob({
   imageUrl,
   publicId,
 }) {
+  if (!isCloudinaryConfigured) {
+    throw new Error(
+      "Cloudinary is not configured; cannot create a vehicle image cleanup job.",
+    );
+  }
+
   if (
     typeof vehicleId !== "string" ||
     !/^[a-fA-F0-9]{24}$/.test(vehicleId) ||
@@ -450,11 +457,33 @@ async function processCleanupJob(job) {
   }
 }
 
-export async function runVehicleImageCleanupWorker() {
+export async function runVehicleImageCleanupWorker({
+  cloudinaryConfigured = isCloudinaryConfigured,
+} = {}) {
   if (workerIsRunning || mongoose.connection.readyState !== 1) {
-    return;
+    return {
+      skipped: true,
+      reason: workerIsRunning ? "already_running" : "database_offline",
+    };
   }
 
+  // Pause before recovering, expiring, or claiming jobs so temporary
+  // Cloudinary unavailability preserves queued jobs and retry counters.
+  if (!cloudinaryConfigured) {
+    if (!loggedCloudinaryPause) {
+      console.warn(
+        "[Cloudinary] Vehicle image cleanup worker paused because Cloudinary is not configured. Queued jobs are preserved.",
+      );
+      loggedCloudinaryPause = true;
+    }
+
+    return {
+      skipped: true,
+      reason: "cloudinary_unavailable",
+    };
+  }
+
+  loggedCloudinaryPause = false;
   workerIsRunning = true;
 
   try {
@@ -472,6 +501,11 @@ export async function runVehicleImageCleanupWorker() {
 
       await processCleanupJob(job);
     }
+
+    return {
+      skipped: false,
+      reason: null,
+    };
   } finally {
     workerIsRunning = false;
   }

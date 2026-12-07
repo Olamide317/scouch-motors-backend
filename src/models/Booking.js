@@ -191,7 +191,14 @@ const bookingSchema = new mongoose.Schema(
 
     verificationStatus: {
       type: String,
-      enum: ["not_submitted", "pending", "approved", "rejected"],
+      enum: [
+        "not_submitted",
+        "pending",
+        "sandbox_matched",
+        "not_required",
+        "approved",
+        "rejected",
+      ],
       default: "not_submitted",
     },
 
@@ -219,7 +226,65 @@ const bookingSchema = new mongoose.Schema(
       default: "",
     },
 
+    cancelledAt: {
+      type: Date,
+      default: null,
+    },
+
+    cancelledBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+
+    cancellationReason: {
+      type: String,
+      trim: true,
+      maxlength: 500,
+      default: "",
+    },
+
     holdExpiresAt: {
+      type: Date,
+      default: null,
+    },
+
+    confirmedAt: {
+      type: Date,
+      default: null,
+    },
+
+    paidAt: {
+      type: Date,
+      default: null,
+    },
+
+    confirmedPaymentReference: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
+    reconciliationStatus: {
+      type: String,
+      enum: ["none", "required"],
+      default: "none",
+    },
+
+    reconciliationReason: {
+      type: String,
+      trim: true,
+      maxlength: 200,
+      default: "",
+    },
+
+    reconciliationPaymentReference: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
+    reconciliationRecordedAt: {
       type: Date,
       default: null,
     },
@@ -287,6 +352,11 @@ bookingSchema.index({
   status: 1,
   "rentalPeriod.pickupAt": 1,
   "rentalPeriod.returnAt": 1,
+});
+
+bookingSchema.index({
+  reconciliationStatus: 1,
+  reconciliationRecordedAt: -1,
 });
 
 const Booking = mongoose.model("Booking", bookingSchema);

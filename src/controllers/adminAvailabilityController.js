@@ -1,10 +1,10 @@
 import { StatusCodes } from "http-status-codes";
 import mongoose from "mongoose";
 
-import CheckoutLock from "../models/CheckoutLock.js";
 import Vehicle from "../models/Vehicle.js";
 import Booking from "../models/Booking.js";
 import AvailabilityBlock from "../models/AvailabilityBlock.js";
+import { findBlockingCheckoutConflict } from "../services/checkoutLockService.js";
 
 class AvailabilityRuleError extends Error {
   constructor(message, statusCode = 409) {
@@ -139,19 +139,20 @@ export const createAvailabilityBlock = async (req, res) => {
           );
         }
 
-        // C. Check active checkout locks
-        const conflictingCheckoutLock =
-          await CheckoutLock.exists({
-            vehicle: id,
-            status: "active",
-            expiresAt: { $gt: new Date() },
-            "rentalPeriod.pickupAt": { $lt: endDate },
-            "rentalPeriod.returnAt": { $gt: startDate },
-          }).session(session);
+        // C. Check active checkout locks & expired locks with unresolved payments
+        const lockConflict = await findBlockingCheckoutConflict({
+          vehicleId: id,
+          pickupAt: startDate,
+          returnAt: endDate,
+          now: new Date(),
+          session,
+        });
 
-        if (conflictingCheckoutLock) {
+        if (lockConflict.blocked) {
           throw new AvailabilityRuleError(
-            "This vehicle has an active checkout for the selected period"
+            lockConflict.reason === "unresolved_payment_hold"
+              ? "This vehicle has an unresolved payment hold for the selected period"
+              : "This vehicle has an active checkout for the selected period"
           );
         }
 

@@ -18,6 +18,7 @@
 const sessionTransitions = {
   created: [
     "pending",
+    "processing",
     "reconciling",
     "cancelled",
   ],
@@ -41,9 +42,38 @@ const sessionTransitions = {
   incorrect_credentials: [],
   name_mismatch: [],
   technical_failure: [],
+  sandbox_matched: [],
+  sandbox_mismatch: [],
+  sandbox_not_found: [],
+  sandbox_review: [],
+  sandbox_error: [],
   expired: [],
   cancelled: [],
   recovery_exhausted: [],
+};
+
+// Sandbox-only HTTP session transitions.
+// These outcomes never satisfy production identity verification.
+const sandboxSessionTransitions = {
+  created: [
+    "processing",
+    "cancelled",
+  ],
+
+  processing: [
+    "sandbox_matched",
+    "sandbox_mismatch",
+    "sandbox_not_found",
+    "sandbox_review",
+    "sandbox_error",
+  ],
+
+  sandbox_matched: [],
+  sandbox_mismatch: [],
+  sandbox_not_found: [],
+  sandbox_review: [],
+  sandbox_error: [],
+  cancelled: [],
 };
 
 // Ordinary verification-cycle transitions.
@@ -172,5 +202,21 @@ export function assertReviewTransition(
     currentStatus,
     nextStatus,
     "VerificationReview"
+  );
+}
+
+/**
+ * Validate a sandbox demo session transition performed
+ * by the non-production HTTP verification controller.
+ */
+export function assertSandboxSessionTransition(
+  currentStatus,
+  nextStatus
+) {
+  return assertTransition(
+    sandboxSessionTransitions,
+    currentStatus,
+    nextStatus,
+    "SandboxVerificationSession"
   );
 }

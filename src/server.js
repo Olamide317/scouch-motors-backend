@@ -1,6 +1,6 @@
 import "dotenv/config";
 import app from "./app.js";
-import connectDB from "./config/db.js";
+import connectDB, { isAiStudioPreviewMode } from "./config/db.js";
 import { startVehicleImageCleanupWorker } from "./services/vehicleImageCleanupService.js";
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -8,14 +8,23 @@ const HOST = "0.0.0.0";
 
 const startServer = async () => {
   try {
-    const dbConnected = await connectDB();
+    const previewMode = isAiStudioPreviewMode();
+    const dbConnected = await connectDB({
+      allowOfflineInPreview: previewMode,
+    });
+
+    if (!dbConnected && !previewMode) {
+      throw new Error(
+        "MongoDB connection is required outside AI Studio preview mode."
+      );
+    }
 
     // Start background Cloudinary image cleanup only when MongoDB is connected.
     if (dbConnected) {
       startVehicleImageCleanupWorker();
     } else {
       console.warn(
-        "[AI Studio] Skipping vehicle image cleanup worker while MongoDB is offline."
+        "[AI Studio Preview] Running without MongoDB; vehicle image cleanup worker is not started."
       );
     }
 

@@ -1,15 +1,19 @@
+import mongoose from "mongoose";
 import { randomUUID } from "node:crypto";
 
 import Booking from "../models/Booking.js";
 import Payment from "../models/Payment.js";
-import VerificationSession from
-  "../modules/verification/models/VerificationSession.js";
-import VerificationCycle from
-  "../modules/verification/models/VerificationCycle.js";
+import CheckoutLock from "../models/CheckoutLock.js";
+import { evaluateCheckoutVerificationEligibility } from "../modules/verification/services/sandboxEligibilityService.js";
 import {
-  verifyAndRecordTestPayment,
+  expireBookingIfPastPickupInSession,
+  EXPIRABLE_BOOKING_STATUSES,
+  UNRESOLVED_PAYMENT_STATUSES,
+} from "../services/checkoutLockService.js";
+import {
+  verifyAndSettleTestPayment,
   PaymentVerificationError,
-} from "../services/paystackPaymentVerificationService.js";
+} from "../services/paymentSettlementService.js";
 import {
   initializePaystackTransaction,
 } from "../services/paystackService.js";
@@ -17,6 +21,25 @@ import {
 const isValidId = (id) =>
   typeof id === "string" &&
   /^[a-fA-F0-9]{24}$/.test(id);
+
+const TRANSACTION_OPTIONS = {
+  readPreference: "primary",
+  readConcern: { level: "snapshot" },
+  writeConcern: { w: "majority" },
+};
+
+let paymentIndexesPromise = null;
+
+function ensurePaymentIndexes() {
+  if (!paymentIndexesPromise) {
+    paymentIndexesPromise = Payment.init().catch((error) => {
+      paymentIndexesPromise = null;
+      throw error;
+    });
+  }
+
+  return paymentIndexesPromise;
+}
 
 // POST /api/payments/test/bookings/:bookingId/initialize
 export const initializeTestPayment = async (req, res) => {
@@ -80,7 +103,7 @@ export const initializeTestPayment = async (req, res) => {
       customer: user._id,
     })
       .select(
-        "status verificationStatus paymentStatus pricing"
+        "customer vehicle status verificationStatus paymentStatus pricing rentalPeriod holdExpiresAt"
       )
       .lean();
 
@@ -91,64 +114,100 @@ export const initializeTestPayment = async (req, res) => {
       });
     }
 
-    // This is a demonstration transaction only.
+    const pickupAt = booking.rentalPeriod?.pickupAt;
+    const now = new Date();
+
     if (
-      ![
-        "requested",
-        "provisionally_approved",
-        "awaiting_payment",
-      ].includes(booking.status) ||
-      !["unpaid", "failed"].includes(
-        booking.paymentStatus
-      )
+      !(pickupAt instanceof Date) ||
+      Number.isNaN(pickupAt.getTime())
     ) {
-      return res.status(409).json({
+      return res.status(400).json({
         success: false,
-        message: "Booking cannot start a test payment.",
+        message: "Booking has invalid rental dates.",
       });
     }
 
-    // Use the customer's latest sandbox session.
-    const latestSession =
-      await VerificationSession.findOne({
-        user: user._id,
-      })
-        .sort({ createdAt: -1, _id: -1 })
-        .select(
-          "cycle status method provider consentVersion " +
-          "consentedAt consentWithdrawnAt " +
-          "identityRevisionAtStart " +
-          "accountLifecycleRevisionAtStart"
-        )
-        .lean();
+    if (pickupAt <= now) {
+      if (EXPIRABLE_BOOKING_STATUSES.includes(booking.status)) {
+        const expirySession = await mongoose.startSession();
+        let expiredBooking = null;
 
-    const validDemo = Boolean(
-      latestSession &&
-      latestSession.status === "sandbox_matched" &&
-      latestSession.method === "nin" &&
-      latestSession.provider === "ninja" &&
-      latestSession.consentVersion ===
-        "scouch-sandbox-demo-v1" &&
-      latestSession.consentedAt &&
-      !latestSession.consentWithdrawnAt &&
-      latestSession.identityRevisionAtStart ===
-        (user.identityRevision ?? 0) &&
-      latestSession.accountLifecycleRevisionAtStart ===
-        (user.accountLifecycleRevision ?? 0)
-    );
+        try {
+          await expirySession.withTransaction(async () => {
+            const hasPaymentActivity = await Payment.exists({
+              booking: booking._id,
+              status: { $in: [...UNRESOLVED_PAYMENT_STATUSES, "success"] },
+            }).session(expirySession);
 
-    const activeCycle = validDemo
-      ? await VerificationCycle.exists({
-          _id: latestSession.cycle,
-          user: user._id,
-          status: "active",
-        })
-      : null;
+            if (!hasPaymentActivity) {
+              expiredBooking = await expireBookingIfPastPickupInSession({
+                booking,
+                now,
+                session: expirySession,
+              });
+            }
+          }, TRANSACTION_OPTIONS);
+        } finally {
+          await expirySession.endSession();
+        }
 
-    if (!validDemo || !activeCycle) {
+        if (expiredBooking) {
+          return res.status(409).json({
+            success: false,
+            message: "Booking has expired because the pickup time has passed.",
+            booking: expiredBooking,
+          });
+        }
+      }
+
+      return res.status(409).json({
+        success: false,
+        message: "Rental pickup date must be in the future.",
+      });
+    }
+
+    // Only admin-approved bookings transitioned to awaiting_payment
+    // may initialize a test payment.
+    if (
+      booking.status !== "awaiting_payment" ||
+      !["unpaid", "failed"].includes(booking.paymentStatus)
+    ) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "Booking must be approved and awaiting payment before initializing test payment.",
+      });
+    }
+
+    // Validate verification eligibility via shared service.
+    const eligibility = await evaluateCheckoutVerificationEligibility({
+      user,
+      bookingVerificationStatus: booking.verificationStatus,
+    });
+
+    if (!eligibility.eligible) {
       return res.status(403).json({
         success: false,
         message: "No valid sandbox demo verification.",
+        reason: eligibility.reason,
+      });
+    }
+
+    // Require an active, unexpired checkout lock owned by this customer.
+    const activeLock = await CheckoutLock.findOne({
+      booking: booking._id,
+      customer: user._id,
+      status: "active",
+      expiresAt: { $gt: now },
+    })
+      .select("_id lockToken expiresAt")
+      .lean();
+
+    if (!activeLock) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "An active checkout lock is required before initializing test payment.",
       });
     }
 
@@ -169,8 +228,8 @@ export const initializeTestPayment = async (req, res) => {
       });
     }
 
-    // Ensure MongoDB indexes have been initialized.
-    await Payment.init();
+    // Ensure MongoDB indexes have been initialized once.
+    await ensurePaymentIndexes();
 
     // Do not issue another test charge after success.
     const successfulPayment = await Payment.exists({
@@ -195,7 +254,12 @@ export const initializeTestPayment = async (req, res) => {
     }).lean();
 
     if (existingPayment) {
+      const lockTokenMatches =
+        !existingPayment.checkoutLockToken ||
+        existingPayment.checkoutLockToken === activeLock.lockToken;
+
       if (
+        lockTokenMatches &&
         existingPayment.authorizationUrl &&
         ["initialized", "pending"].includes(
           existingPayment.status
@@ -211,6 +275,7 @@ export const initializeTestPayment = async (req, res) => {
             authorizationUrl:
               existingPayment.authorizationUrl,
             environment: "test",
+            status: existingPayment.status,
           },
           realCheckoutAuthorized: false,
         });
@@ -220,22 +285,27 @@ export const initializeTestPayment = async (req, res) => {
         success: false,
         message:
           "An existing payment attempt requires reconciliation.",
+        reference: existingPayment.reference,
       });
     }
 
     const reference = `scouch-test-${randomUUID()}`;
 
     // Reserve our local payment attempt before
-    // contacting Paystack.
+    // contacting Paystack, bound to the exact active checkout lock attempt.
     const payment = await Payment.create({
       booking: booking._id,
       customer: user._id,
+      checkoutLock: activeLock._id,
+      checkoutLockToken: activeLock.lockToken ?? null,
       reference,
       amountKobo,
       currency: "NGN",
       provider: "paystack",
       environment: "test",
       status: "created",
+      settlementStatus: "unsettled",
+      reconciliationStatus: "none",
     });
 
     let transaction;
@@ -349,14 +419,24 @@ export const verifyTestPayment = async (req, res) => {
       });
     }
 
-    const result = await verifyAndRecordTestPayment(
-      reference
-    );
+    const result = await verifyAndSettleTestPayment({
+      reference,
+      expectedCustomerId: req.user._id,
+    });
 
     return res.status(200).json({
       success: true,
-      payment: result,
-      bookingUpdated: false,
+      outcome: result.outcome,
+      idempotent: result.idempotent,
+      payment: result.payment,
+      booking: result.booking,
+      lock: result.lock,
+      bookingUpdated: result.bookingUpdated,
+      bookingConfirmed: result.bookingConfirmed,
+      lockConverted: result.lockConverted,
+      lockReleased: result.lockReleased,
+      reconciliationRequired: result.reconciliationRequired,
+      reconciliationReason: result.reconciliationReason,
       realCheckoutAuthorized: false,
     });
   } catch (error) {
@@ -397,16 +477,26 @@ export const getMyTestPayments = async (req, res) => {
       environment: "test",
     })
       .sort({ createdAt: -1, _id: -1 })
-      .select("booking status amountKobo verifiedAt")
+      .select(
+        "reference booking status settlementStatus reconciliationStatus reconciliationReason reconciliationRecordedAt amountKobo currency verifiedAt paidAt settledAt"
+      )
       .lean();
 
     return res.status(200).json({
       success: true,
       payments: payments.map((payment) => ({
+        reference: payment.reference,
         bookingId: String(payment.booking),
         status: payment.status,
+        settlementStatus: payment.settlementStatus ?? "unsettled",
+        reconciliationStatus: payment.reconciliationStatus ?? "none",
+        reconciliationReason: payment.reconciliationReason || null,
+        reconciliationRecordedAt: payment.reconciliationRecordedAt ?? null,
         amountKobo: payment.amountKobo,
+        currency: payment.currency ?? "NGN",
         verifiedAt: payment.verifiedAt,
+        paidAt: payment.paidAt ?? null,
+        settledAt: payment.settledAt ?? null,
         environment: "test",
       })),
       realCheckoutAuthorized: false,
@@ -417,6 +507,243 @@ export const getMyTestPayments = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Unable to retrieve test payments.",
+    });
+  }
+};
+
+// GET /api/payments/admin/test
+export const getAdminTestPayments = async (req, res) => {
+  try {
+    const page = Number(req.query.page ?? 1);
+    const limit = Number(req.query.limit ?? 20);
+    const {
+      reconciliationStatus,
+      status,
+      settlementStatus,
+      bookingId,
+    } = req.query;
+
+    const skip = (page - 1) * limit;
+
+    if (
+      !Number.isSafeInteger(page) ||
+      page < 1 ||
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > 50 ||
+      !Number.isSafeInteger(skip)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid pagination parameters.",
+      });
+    }
+
+    const filter = {
+      provider: "paystack",
+      environment: "test",
+    };
+
+    if (reconciliationStatus !== undefined) {
+      const allowedReconciliation =
+        Payment.schema.path("reconciliationStatus").enumValues;
+
+      if (
+        typeof reconciliationStatus !== "string" ||
+        !allowedReconciliation.includes(reconciliationStatus)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid reconciliation status.",
+        });
+      }
+
+      filter.reconciliationStatus = reconciliationStatus;
+    }
+
+    if (status !== undefined) {
+      const allowedStatuses = Payment.schema.path("status").enumValues;
+
+      if (typeof status !== "string" || !allowedStatuses.includes(status)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid payment status.",
+        });
+      }
+
+      filter.status = status;
+    }
+
+    if (settlementStatus !== undefined) {
+      const allowedSettlement =
+        Payment.schema.path("settlementStatus").enumValues;
+
+      if (
+        typeof settlementStatus !== "string" ||
+        !allowedSettlement.includes(settlementStatus)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid settlement status.",
+        });
+      }
+
+      filter.settlementStatus = settlementStatus;
+    }
+
+    if (bookingId !== undefined) {
+      if (!isValidId(bookingId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid booking ID.",
+        });
+      }
+
+      filter.booking = bookingId;
+    }
+
+    const sort =
+      reconciliationStatus === "required"
+        ? { reconciliationRecordedAt: -1, createdAt: -1 }
+        : { createdAt: -1, _id: -1 };
+
+    const [payments, total] = await Promise.all([
+      Payment.find(filter)
+        .select(
+          "reference booking customer provider environment amountKobo currency status providerTransactionId checkoutLock settlementStatus settledAt reconciliationStatus reconciliationReason reconciliationRecordedAt reconciliationContext initializedAt verifiedAt paidAt createdAt"
+        )
+        .populate({
+          path: "booking",
+          select:
+            "vehicle rentalPeriod status verificationStatus paymentStatus confirmedAt reconciliationStatus reconciliationReason reconciliationRecordedAt",
+        })
+        .populate({
+          path: "customer",
+          select: "firstName lastName email",
+        })
+        .sort(sort)
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+
+      Payment.countDocuments(filter),
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      message: "Admin test payments retrieved successfully.",
+      payments: payments.map((payment) => ({
+        reference: payment.reference,
+        booking: payment.booking,
+        customer: payment.customer,
+        provider: payment.provider,
+        environment: payment.environment,
+        amountKobo: payment.amountKobo,
+        currency: payment.currency,
+        status: payment.status,
+        providerTransactionId: payment.providerTransactionId ?? null,
+        checkoutLockId: payment.checkoutLock
+          ? String(payment.checkoutLock)
+          : null,
+        settlementStatus: payment.settlementStatus ?? "unsettled",
+        settledAt: payment.settledAt ?? null,
+        reconciliationStatus: payment.reconciliationStatus ?? "none",
+        reconciliationReason: payment.reconciliationReason || null,
+        reconciliationRecordedAt: payment.reconciliationRecordedAt ?? null,
+        reconciliationContext: payment.reconciliationContext ?? null,
+        initializedAt: payment.initializedAt ?? null,
+        verifiedAt: payment.verifiedAt ?? null,
+        paidAt: payment.paidAt ?? null,
+        createdAt: payment.createdAt ?? null,
+      })),
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
+        hasNextPage: skip + payments.length < total,
+      },
+    });
+  } catch (error) {
+    console.error("Retrieve admin test payments failed:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to retrieve admin test payments.",
+    });
+  }
+};
+
+// POST /api/payments/admin/test/:reference/reconcile
+export const reconcileAdminTestPayment = async (req, res) => {
+  if (
+    process.env.NODE_ENV === "production" ||
+    process.env.ENABLE_VERIFICATION_SANDBOX_DEMO !== "true"
+  ) {
+    return res.status(403).json({
+      success: false,
+      message: "Test payment reconciliation is disabled.",
+    });
+  }
+
+  const { reference } = req.params;
+
+  if (
+    typeof reference !== "string" ||
+    !/^[A-Za-z0-9.=-]{1,100}$/.test(reference)
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid payment reference.",
+    });
+  }
+
+  // Never accept client-supplied payment outcomes.
+  if (req.body && Object.keys(req.body).length > 0) {
+    return res.status(400).json({
+      success: false,
+      message: "This endpoint requires an empty body.",
+    });
+  }
+
+  if (!process.env.PAYSTACK_SECRET_KEY?.startsWith("sk_test_")) {
+    return res.status(503).json({
+      success: false,
+      message: "Authorized Paystack test credentials are required.",
+    });
+  }
+
+  try {
+    const result = await verifyAndSettleTestPayment({ reference });
+
+    return res.status(200).json({
+      success: true,
+      outcome: result.outcome,
+      idempotent: result.idempotent,
+      payment: result.payment,
+      booking: result.booking,
+      lock: result.lock,
+      bookingUpdated: result.bookingUpdated,
+      bookingConfirmed: result.bookingConfirmed,
+      lockConverted: result.lockConverted,
+      lockReleased: result.lockReleased,
+      reconciliationRequired: result.reconciliationRequired,
+      reconciliationReason: result.reconciliationReason,
+      realCheckoutAuthorized: false,
+    });
+  } catch (error) {
+    if (error instanceof PaymentVerificationError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+
+    console.error("Admin Paystack test payment reconciliation failed:", error);
+
+    return res.status(502).json({
+      success: false,
+      message: "Unable to verify Paystack transaction.",
     });
   }
 };

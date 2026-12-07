@@ -1,9 +1,29 @@
+import mongoose from "mongoose";
 import { StatusCodes } from "http-status-codes";
 
 import Booking from "../models/Booking.js";
+import Payment from "../models/Payment.js";
 import {
   checkVehicleAvailability,
 } from "../services/availabilityService.js";
+import {
+  releaseActiveCheckoutLockInSession,
+  expireBookingIfPastPickupInSession,
+  UNRESOLVED_PAYMENT_STATUSES,
+  EXPIRABLE_BOOKING_STATUSES,
+} from "../services/checkoutLockService.js";
+
+const ADMIN_CANCELLABLE_STATUSES = [
+  "requested",
+  "provisionally_approved",
+  "awaiting_payment",
+];
+
+const TRANSACTION_OPTIONS = {
+  readPreference: "primary",
+  readConcern: { level: "snapshot" },
+  writeConcern: { w: "majority" },
+};
 
 const isValidId = (id) =>
   typeof id === "string" &&
@@ -14,7 +34,7 @@ export const getAdminBookings = async (req, res) => {
   try {
     const page = Number(req.query.page ?? 1);
     const limit = Number(req.query.limit ?? 10);
-    const { status } = req.query;
+    const { status, reconciliationStatus } = req.query;
 
     const skip = (page - 1) * limit;
 
@@ -52,10 +72,28 @@ export const getAdminBookings = async (req, res) => {
       filter.status = status;
     }
 
+    // Optional filtering by reconciliation status
+    if (reconciliationStatus !== undefined) {
+      const allowedReconciliation =
+        Booking.schema.path("reconciliationStatus").enumValues;
+
+      if (
+        typeof reconciliationStatus !== "string" ||
+        !allowedReconciliation.includes(reconciliationStatus)
+      ) {
+        return res.status(StatusCodes.BAD_REQUEST).json({
+          success: false,
+          message: "Invalid reconciliation status",
+        });
+      }
+
+      filter.reconciliationStatus = reconciliationStatus;
+    }
+
     const [bookings, total] = await Promise.all([
       Booking.find(filter)
         .select(
-          "customer vehicle rentalPeriod pricing status verificationStatus paymentStatus reviewedBy reviewedAt rejectionReason createdAt"
+          "customer vehicle rentalPeriod pricing status verificationStatus paymentStatus holdExpiresAt confirmedAt paidAt confirmedPaymentReference reconciliationStatus reconciliationReason reconciliationPaymentReference reconciliationRecordedAt reviewedBy reviewedAt rejectionReason cancelledAt cancelledBy cancellationReason createdAt"
         )
         .populate({
           path: "customer",
@@ -73,10 +111,59 @@ export const getAdminBookings = async (req, res) => {
       Booking.countDocuments(filter),
     ]);
 
+    const flaggedBookingIds = bookings
+      .filter((booking) => booking.reconciliationStatus === "required")
+      .map((booking) => booking._id);
+
+    let enrichedBookings = bookings;
+
+    if (flaggedBookingIds.length > 0) {
+      const flaggedPayments = await Payment.find({
+        booking: { $in: flaggedBookingIds },
+        reconciliationStatus: "required",
+      })
+        .select(
+          "reference booking status amountKobo currency settlementStatus reconciliationStatus reconciliationReason reconciliationRecordedAt verifiedAt paidAt"
+        )
+        .sort({ reconciliationRecordedAt: -1, createdAt: -1 })
+        .lean();
+
+      const paymentsByBooking = new Map();
+
+      for (const payment of flaggedPayments) {
+        const key = String(payment.booking);
+        if (!paymentsByBooking.has(key)) {
+          paymentsByBooking.set(key, []);
+        }
+        paymentsByBooking.get(key).push({
+          reference: payment.reference,
+          status: payment.status,
+          amountKobo: payment.amountKobo,
+          currency: payment.currency,
+          settlementStatus: payment.settlementStatus,
+          reconciliationStatus: payment.reconciliationStatus,
+          reconciliationReason: payment.reconciliationReason || null,
+          reconciliationRecordedAt: payment.reconciliationRecordedAt ?? null,
+          verifiedAt: payment.verifiedAt ?? null,
+          paidAt: payment.paidAt ?? null,
+        });
+      }
+
+      enrichedBookings = bookings.map((booking) =>
+        booking.reconciliationStatus === "required"
+          ? {
+              ...booking,
+              reconciliationPayments:
+                paymentsByBooking.get(String(booking._id)) ?? [],
+            }
+          : booking
+      );
+    }
+
     return res.status(StatusCodes.OK).json({
       success: true,
       message: "Admin bookings retrieved successfully",
-      bookings,
+      bookings: enrichedBookings,
       pagination: {
         page,
         limit,
@@ -224,7 +311,7 @@ const reviewBooking = (decision) => async (req, res) => {
           runValidators: true,
         }
       ).select(
-        "customer vehicle rentalPeriod status verificationStatus paymentStatus reviewedBy reviewedAt rejectionReason"
+        "customer vehicle rentalPeriod status verificationStatus paymentStatus holdExpiresAt reviewedBy reviewedAt rejectionReason"
       );
 
     if (!updatedBooking) {
@@ -259,3 +346,194 @@ const reviewBooking = (decision) => async (req, res) => {
 export const approveBooking = reviewBooking("approve");
 
 export const rejectBooking = reviewBooking("reject");
+
+// PATCH /api/admin/bookings/:id/cancel
+export const cancelAdminBooking = async (req, res) => {
+  const { id } = req.params;
+  const reason = req.body?.reason;
+
+  if (!isValidId(id)) {
+    return res.status(StatusCodes.BAD_REQUEST).json({
+      success: false,
+      message: "Invalid booking ID",
+    });
+  }
+
+  if (
+    typeof reason !== "string" ||
+    !reason.trim() ||
+    reason.trim().length > 500
+  ) {
+    return res.status(StatusCodes.BAD_REQUEST).json({
+      success: false,
+      message: "A cancellation reason of 1 to 500 characters is required",
+    });
+  }
+
+  const cancellationReason = reason.trim();
+  const session = await mongoose.startSession();
+
+  try {
+    const outcome = await session.withTransaction(async () => {
+      const booking = await Booking.findById(id)
+        .select(
+          "customer vehicle rentalPeriod status verificationStatus paymentStatus holdExpiresAt cancelledAt cancelledBy cancellationReason"
+        )
+        .session(session)
+        .lean();
+
+      if (!booking) {
+        return {
+          statusCode: StatusCodes.NOT_FOUND,
+          body: {
+            success: false,
+            message: "Booking not found",
+          },
+        };
+      }
+
+      // Administrators cannot administratively cancel their own booking request.
+      if (String(booking.customer) === String(req.user._id)) {
+        return {
+          statusCode: StatusCodes.FORBIDDEN,
+          body: {
+            success: false,
+            message: "You cannot cancel your own booking request as an administrator",
+          },
+        };
+      }
+
+      const [successfulPayment, unresolvedPayment] = await Promise.all([
+        Payment.exists({
+          booking: booking._id,
+          status: "success",
+        }).session(session),
+        Payment.exists({
+          booking: booking._id,
+          status: { $in: UNRESOLVED_PAYMENT_STATUSES },
+        }).session(session),
+      ]);
+
+      if (
+        successfulPayment ||
+        booking.paymentStatus === "paid" ||
+        booking.status === "confirmed"
+      ) {
+        return {
+          statusCode: StatusCodes.CONFLICT,
+          body: {
+            success: false,
+            message:
+              "Confirmed or paid bookings cannot be cancelled without a refund workflow",
+          },
+        };
+      }
+
+      if (unresolvedPayment || booking.paymentStatus === "pending") {
+        return {
+          statusCode: StatusCodes.CONFLICT,
+          body: {
+            success: false,
+            message:
+              "Cannot cancel booking while a payment attempt is unresolved",
+          },
+        };
+      }
+
+      if (!ADMIN_CANCELLABLE_STATUSES.includes(booking.status)) {
+        return {
+          statusCode: StatusCodes.CONFLICT,
+          body: {
+            success: false,
+            message: "Only unconfirmed bookings can be cancelled in this workflow",
+          },
+        };
+      }
+
+      const now = new Date();
+
+      if (
+        EXPIRABLE_BOOKING_STATUSES.includes(booking.status) &&
+        booking.rentalPeriod?.pickupAt instanceof Date &&
+        booking.rentalPeriod.pickupAt <= now
+      ) {
+        const expiredBooking = await expireBookingIfPastPickupInSession({
+          booking,
+          now,
+          session,
+        });
+
+        return {
+          statusCode: StatusCodes.CONFLICT,
+          body: {
+            success: false,
+            message: "Booking has expired because the pickup time has passed",
+            booking: expiredBooking,
+          },
+        };
+      }
+
+      const lockReleased = await releaseActiveCheckoutLockInSession({
+        bookingId: booking._id,
+        now,
+        session,
+      });
+
+      const updatedBooking = await Booking.findOneAndUpdate(
+        {
+          _id: booking._id,
+          status: { $in: ADMIN_CANCELLABLE_STATUSES },
+        },
+        {
+          $set: {
+            status: "cancelled",
+            holdExpiresAt: null,
+            cancelledAt: now,
+            cancelledBy: req.user._id,
+            cancellationReason,
+          },
+        },
+        {
+          session,
+          returnDocument: "after",
+          runValidators: true,
+        }
+      )
+        .select(
+          "customer vehicle rentalPeriod status verificationStatus paymentStatus holdExpiresAt reviewedBy reviewedAt rejectionReason cancelledAt cancelledBy cancellationReason"
+        )
+        .lean();
+
+      if (!updatedBooking) {
+        return {
+          statusCode: StatusCodes.CONFLICT,
+          body: {
+            success: false,
+            message: "Booking status changed during cancellation",
+          },
+        };
+      }
+
+      return {
+        statusCode: StatusCodes.OK,
+        body: {
+          success: true,
+          message: "Booking cancelled by administrator",
+          lockReleased,
+          booking: updatedBooking,
+        },
+      };
+    }, TRANSACTION_OPTIONS);
+
+    return res.status(outcome.statusCode).json(outcome.body);
+  } catch (error) {
+    console.error("Admin cancel booking error:", error);
+
+    return res.status(StatusCodes.INTERNAL_SERVER_ERROR).json({
+      success: false,
+      message: "Unable to cancel booking",
+    });
+  } finally {
+    await session.endSession();
+  }
+};

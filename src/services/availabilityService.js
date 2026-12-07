@@ -1,7 +1,7 @@
 import Vehicle from "../models/Vehicle.js";
 import Booking from "../models/Booking.js";
 import AvailabilityBlock from "../models/AvailabilityBlock.js";
-import CheckoutLock from "../models/CheckoutLock.js";
+import { findBlockingCheckoutConflict } from "./checkoutLockService.js";
 
 export const checkVehicleAvailability = async ({
   vehicleId,
@@ -94,13 +94,12 @@ export const checkVehicleAvailability = async ({
         },
       }),
 
-      // 3. Active, unexpired checkout locks
-      CheckoutLock.exists({
-        vehicle: vehicleId,
-        status: "active",
-        expiresAt: { $gt: now },
-        "rentalPeriod.pickupAt": { $lt: endDate },
-        "rentalPeriod.returnAt": { $gt: startDate },
+      // 3. Active unexpired locks OR expired locks with unresolved payments
+      findBlockingCheckoutConflict({
+        vehicleId,
+        pickupAt: startDate,
+        returnAt: endDate,
+        now,
       }),
     ]);
 
@@ -120,10 +119,13 @@ export const checkVehicleAvailability = async ({
     };
   }
 
-  if (conflictingCheckoutLock) {
+  if (conflictingCheckoutLock.blocked) {
     return {
       available: false,
-      reason: "checkout_in_progress",
+      reason:
+        conflictingCheckoutLock.reason === "unresolved_payment_hold"
+          ? "payment_pending_reconciliation"
+          : "checkout_in_progress",
     };
   }
 

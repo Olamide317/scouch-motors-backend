@@ -107,5 +107,7 @@ export async function verifyPaystackTransaction(reference) {
     currency: data.currency,
     environment: data.domain,
     paidAt: data.paid_at ?? null,
+    providerTransactionId:
+      data.id !== undefined && data.id !== null ? String(data.id) : null,
   };
 }

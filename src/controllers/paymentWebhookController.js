@@ -6,8 +6,9 @@ import {
 import Payment from "../models/Payment.js";
 
 import {
-  verifyAndRecordTestPayment,
-} from "../services/paystackPaymentVerificationService.js";
+  verifyAndSettleTestPayment,
+  PaymentVerificationError,
+} from "../services/paymentSettlementService.js";
 
 function signaturesMatch(expected, suppliedHex) {
   if (
@@ -167,7 +168,7 @@ export const handlePaystackTestWebhook = async (req, res) => {
       provider: "paystack",
       environment: "test",
     })
-      .select("status amountKobo currency")
+      .select("status settlementStatus amountKobo currency")
       .lean();
 
     // Ignore events unrelated to our payment records.
@@ -186,30 +187,50 @@ export const handlePaystackTestWebhook = async (req, res) => {
       return res.sendStatus(409);
     }
 
-    // An already completed payment is processed once.
-    if (payment.status === "success") {
+    // An already settled successful payment (confirmed or flagged for
+    // reconciliation) is acknowledged idempotently without re-running transitions.
+    if (
+      payment.status === "success" &&
+      (payment.settlementStatus === "confirmed" ||
+        payment.settlementStatus === "reconciliation_required")
+    ) {
       return res.sendStatus(200);
     }
 
-    // Reuse our existing provider verification service.
-    // This checks Paystack's API before updating MongoDB.
-    const result = await verifyAndRecordTestPayment(
-      data.reference
-    );
+    // Always verify authoritatively with Paystack's API and settle inside
+    // the shared MongoDB transaction service.
+    const result = await verifyAndSettleTestPayment({
+      reference: data.reference,
+    });
 
-    if (result.status !== "success") {
+    if (result.payment?.status !== "success") {
       return res.sendStatus(503);
     }
 
-    // Booking status and paymentStatus are untouched.
+    // Both "confirmed" and "reconciliation_required" outcomes are durably
+    // recorded inside the transaction; acknowledge with 200 to stop retries.
     return res.sendStatus(200);
   } catch (error) {
+    if (error instanceof PaymentVerificationError) {
+      if (error.statusCode === 404) {
+        return res.sendStatus(200);
+      }
+
+      if (error.statusCode === 400 || error.statusCode === 409) {
+        console.error(
+          "Paystack webhook settlement rejected:",
+          error.message
+        );
+        return res.sendStatus(error.statusCode);
+      }
+    }
+
     console.error(
       "Paystack webhook processing failed:",
       error
     );
 
-    // Let Paystack retry when processing fails.
+    // Let Paystack retry when transient processing or provider verification fails.
     return res.sendStatus(503);
   }
 };

@@ -12,7 +12,223 @@ import {
   classifyNinjaSandboxOutcome,
 } from "../services/ninjaOutcomeClassifier.js";
 
-import { assessCycleAttemptCapacity } from "../services/attemptPolicy.js";
+import {
+  assessCycleAttemptCapacity,
+  planAttemptOutcome,
+} from "../services/attemptPolicy.js";
+import { assertSandboxSessionTransition } from "../services/stateRules.js";
+import {
+  evaluateSandboxEligibility,
+  SANDBOX_DEMO_CONSENT_VERSION,
+} from "../services/sandboxEligibilityService.js";
+
+// Compatible with ninjaSandboxClient's 15,000 ms provider timeout (4x headroom).
+export const STALE_PROCESSING_TIMEOUT_MS = 60_000;
+
+export function assessSandboxRetryPolicy({ sessionStatus, cycle }) {
+  const capacity = assessCycleAttemptCapacity(cycle);
+
+  if (!capacity.canAttempt) {
+    return {
+      allowed: false,
+      reason: capacity.reason,
+      message: "Verification cycle is unavailable.",
+    };
+  }
+
+  switch (sessionStatus) {
+    case "sandbox_matched":
+    case "succeeded":
+      return {
+        allowed: false,
+        reason: "already_matched",
+        message: "A demo verification session already matched. Use GET /me.",
+      };
+
+    case "sandbox_review":
+      return {
+        allowed: false,
+        reason: "requires_review",
+        message:
+          "Verification session requires review before another attempt can be started.",
+      };
+
+    case "sandbox_not_found":
+      // ninjaOutcomeClassifier marks not_found as requiresReview: true and
+      // retryable: false; attemptPolicy does not list not_found as countable.
+      return {
+        allowed: false,
+        reason: "not_found_requires_review",
+        message:
+          "Identity record was not found and requires review before another attempt can be started.",
+      };
+
+    case "sandbox_error":
+    case "technical_failure": {
+      const plan = planAttemptOutcome({
+        cycle,
+        outcome: "technical_failure",
+      });
+
+      return {
+        allowed: plan.nextCycleStatus === "active",
+        reason: "retryable_technical_error",
+        consumesAllowance: plan.consumesAllowance,
+        remainingAttempts: plan.remainingAttempts,
+        message: null,
+      };
+    }
+
+    case "sandbox_mismatch":
+    case "name_mismatch": {
+      const plan = planAttemptOutcome({
+        cycle,
+        outcome: "name_mismatch",
+      });
+
+      return {
+        allowed: plan.nextCycleStatus === "active",
+        reason: "retryable_name_mismatch",
+        consumesAllowance: plan.consumesAllowance,
+        remainingAttempts: plan.remainingAttempts,
+        message: null,
+      };
+    }
+
+    case "incorrect_credentials":
+      return {
+        allowed: true,
+        reason: "retryable_within_attempt_limit",
+        consumesAllowance: false,
+        remainingAttempts: capacity.remainingAttempts,
+        message: null,
+      };
+
+    case "cancelled":
+    case "expired":
+      return {
+        allowed: true,
+        reason: "retryable_session_closed",
+        consumesAllowance: false,
+        remainingAttempts: capacity.remainingAttempts,
+        message: null,
+      };
+
+    case "recovery_exhausted":
+      return {
+        allowed: false,
+        reason: "recovery_exhausted",
+        message: "Verification recovery attempts have been exhausted.",
+      };
+
+    default:
+      return {
+        allowed: false,
+        reason: "session_not_retryable",
+        message: "A demo session already completed. Use GET /me.",
+      };
+  }
+}
+
+export async function recoverStaleProcessingSession({
+  sessionRecord,
+  cycle = null,
+  now = new Date(),
+  staleTimeoutMs = STALE_PROCESSING_TIMEOUT_MS,
+  dbSession = null,
+}) {
+  if (!sessionRecord || sessionRecord.status !== "processing") {
+    return {
+      recovered: false,
+      concurrentChange: false,
+      session: sessionRecord,
+    };
+  }
+
+  const referenceTime = sessionRecord.updatedAt ?? sessionRecord.createdAt;
+
+  if (
+    !(referenceTime instanceof Date) ||
+    !Number.isFinite(referenceTime.getTime())
+  ) {
+    return {
+      recovered: false,
+      concurrentChange: false,
+      session: sessionRecord,
+    };
+  }
+
+  if (now.getTime() - referenceTime.getTime() < staleTimeoutMs) {
+    return {
+      recovered: false,
+      concurrentChange: false,
+      session: sessionRecord,
+    };
+  }
+
+  assertSandboxSessionTransition("processing", "sandbox_error");
+
+  const cutoff = new Date(now.getTime() - staleTimeoutMs);
+  const options = {
+    returnDocument: "after",
+    runValidators: true,
+    ...(dbSession ? { session: dbSession } : {}),
+  };
+
+  // Atomic, version-aware recovery prevents overwriting a finalized session
+  // and ensures any late in-flight request fails its stateVersion check.
+  const recoveredSession = await VerificationSession.findOneAndUpdate(
+    {
+      _id: sessionRecord._id,
+      user: sessionRecord.user,
+      status: "processing",
+      stateVersion: sessionRecord.stateVersion,
+      updatedAt: { $lte: cutoff },
+    },
+    {
+      $set: {
+        status: "sandbox_error",
+        completedAt: now,
+        lastReconciledAt: now,
+      },
+      $inc: { stateVersion: 1 },
+    },
+    options,
+  );
+
+  if (!recoveredSession) {
+    return {
+      recovered: false,
+      concurrentChange: true,
+      session: null,
+    };
+  }
+
+  await VerificationAuditEvent.create(
+    [
+      {
+        eventType: "sandbox_result_recorded",
+        user: sessionRecord.user,
+        actor: { type: "system" },
+        cycle: sessionRecord.cycle,
+        session: sessionRecord._id,
+        details: {
+          previousStatus: "processing",
+          nextStatus: "sandbox_error",
+          reasonCode: "stale_processing_recovered",
+          policyVersion: cycle?.policyVersion ?? 1,
+        },
+      },
+    ],
+    dbSession ? { session: dbSession } : undefined,
+  );
+
+  return {
+    recovered: true,
+    concurrentChange: false,
+    session: recoveredSession,
+  };
+}
 
 // GET /api/verification/me
 export const getMyVerificationStatus = async (req, res) => {
@@ -214,13 +430,37 @@ export const startSandboxVerification = async (req, res) => {
           };
         }
 
-        const existingSession = await VerificationSession.findOne({
+        let existingSession = await VerificationSession.findOne({
           cycle: cycle._id,
         })
           .sort({ createdAt: -1, _id: -1 })
           .session(dbSession);
 
         if (existingSession) {
+          if (existingSession.status === "processing") {
+            const recovery = await recoverStaleProcessingSession({
+              sessionRecord: existingSession,
+              cycle,
+              now: new Date(),
+              dbSession,
+            });
+
+            if (recovery.concurrentChange) {
+              return {
+                code: 409,
+                body: {
+                  success: false,
+                  message:
+                    "A verification session changed concurrently. Retry the request.",
+                },
+              };
+            }
+
+            if (recovery.recovered) {
+              existingSession = recovery.session;
+            }
+          }
+
           if (OPEN_SESSION_STATUSES.has(existingSession.status)) {
             return {
               code: 200,
@@ -228,13 +468,20 @@ export const startSandboxVerification = async (req, res) => {
             };
           }
 
-          return {
-            code: 409,
-            body: {
-              success: false,
-              message: "A demo session already completed. Use GET /me.",
-            },
-          };
+          const retryDecision = assessSandboxRetryPolicy({
+            sessionStatus: existingSession.status,
+            cycle,
+          });
+
+          if (!retryDecision.allowed) {
+            return {
+              code: 409,
+              body: {
+                success: false,
+                message: retryDecision.message,
+              },
+            };
+          }
         }
       } else {
         cycle = new VerificationCycle({
@@ -257,7 +504,7 @@ export const startSandboxVerification = async (req, res) => {
         method: "nin",
         provider: "ninja",
         status: "created",
-        consentVersion: "scouch-sandbox-demo-v1",
+        consentVersion: SANDBOX_DEMO_CONSENT_VERSION,
         consentedAt: new Date(),
         identityRevisionAtStart: user.identityRevision ?? 0,
         accountLifecycleRevisionAtStart: user.accountLifecycleRevision ?? 0,
@@ -324,7 +571,7 @@ export const startSandboxVerification = async (req, res) => {
   }
 };
 
-const DEMO_CONSENT_VERSION = "scouch-sandbox-demo-v1";
+const DEMO_CONSENT_VERSION = SANDBOX_DEMO_CONSENT_VERSION;
 
 function mapSandboxStatus(outcome) {
   switch (outcome.status) {
@@ -400,6 +647,42 @@ export const runSandboxVerification = async (req, res) => {
       .sort({ createdAt: -1, _id: -1 })
       .lean();
 
+    if (latest?.status === "processing") {
+      const recoverySession = await mongoose.startSession();
+      let wasRecovered = false;
+
+      try {
+        await recoverySession.withTransaction(async () => {
+          const cycleForRecovery = await VerificationCycle.findOne({
+            _id: latest.cycle,
+            user: user._id,
+          })
+            .select("policyVersion")
+            .session(recoverySession)
+            .lean();
+
+          const recovery = await recoverStaleProcessingSession({
+            sessionRecord: latest,
+            cycle: cycleForRecovery,
+            now: new Date(),
+            dbSession: recoverySession,
+          });
+
+          wasRecovered = recovery.recovered;
+        });
+      } finally {
+        await recoverySession.endSession();
+      }
+
+      if (wasRecovered) {
+        return res.status(409).json({
+          success: false,
+          message:
+            "Previous verification attempt timed out and was recovered. Start a new session.",
+        });
+      }
+    }
+
     if (
       !latest ||
       latest.status !== "created" ||
@@ -426,7 +709,11 @@ export const runSandboxVerification = async (req, res) => {
       !assessCycleAttemptCapacity(cycle).canAttempt ||
       latest.identityRevisionAtStart !==
         (user.identityRevision ?? 0) ||
+      cycle.identityRevisionAtStart !==
+        (user.identityRevision ?? 0) ||
       latest.accountLifecycleRevisionAtStart !==
+        (user.accountLifecycleRevision ?? 0) ||
+      cycle.accountLifecycleRevisionAtStart !==
         (user.accountLifecycleRevision ?? 0)
     ) {
       return res.status(409).json({
@@ -434,6 +721,8 @@ export const runSandboxVerification = async (req, res) => {
         message: "Verification cycle or account has changed.",
       });
     }
+
+    assertSandboxSessionTransition(latest.status, "processing");
 
     // Atomically claim the session so two requests
     // cannot call Ninja for the same session.
@@ -481,6 +770,7 @@ export const runSandboxVerification = async (req, res) => {
     let finalStatus = mapSandboxStatus(outcome);
     let reason = outcome.reason;
 
+    let sessionChangedConcurrently = false;
     const dbSession = await mongoose.startSession();
 
     try {
@@ -493,9 +783,8 @@ export const runSandboxVerification = async (req, res) => {
         }).session(dbSession);
 
         if (!current) {
-          throw new Error(
-            "Verification session changed during processing."
-          );
+          sessionChangedConcurrently = true;
+          return;
         }
 
         const currentUser = await User.findById(
@@ -520,6 +809,10 @@ export const runSandboxVerification = async (req, res) => {
             (currentUser.accountLifecycleRevision ?? 0) ||
           !currentCycle ||
           currentCycle.status !== "active" ||
+          currentCycle.identityRevisionAtStart !==
+            (currentUser.identityRevision ?? 0) ||
+          currentCycle.accountLifecycleRevisionAtStart !==
+            (currentUser.accountLifecycleRevision ?? 0) ||
           !assessCycleAttemptCapacity(
             currentCycle
           ).canAttempt
@@ -527,6 +820,8 @@ export const runSandboxVerification = async (req, res) => {
           finalStatus = "sandbox_error";
           reason = "verification_state_changed";
         }
+
+        assertSandboxSessionTransition(current.status, finalStatus);
 
         current.status = finalStatus;
         current.completedAt = new Date();
@@ -557,6 +852,13 @@ export const runSandboxVerification = async (req, res) => {
       });
     } finally {
       await dbSession.endSession();
+    }
+
+    if (sessionChangedConcurrently) {
+      return res.status(409).json({
+        success: false,
+        message: "Verification session changed during processing.",
+      });
     }
 
     return res.status(200).json({
@@ -642,44 +944,9 @@ export const getDemoBookingVerification = async (req, res) => {
       });
     }
 
-    // Always inspect the latest session so an older
-    // successful simulation cannot be reused.
-    const latestSession =
-      await VerificationSession.findOne({
-        user: user._id,
-      })
-        .sort({ createdAt: -1, _id: -1 })
-        .select(
-          "cycle status method provider consentVersion " +
-          "consentedAt consentWithdrawnAt " +
-          "identityRevisionAtStart " +
-          "accountLifecycleRevisionAtStart"
-        )
-        .lean();
-
-    const activeCycle = latestSession
-      ? await VerificationCycle.exists({
-          _id: latestSession.cycle,
-          user: user._id,
-          status: "active",
-        })
-      : null;
-
-    const simulatedMatch = Boolean(
-      latestSession &&
-      activeCycle &&
-      latestSession.status === "sandbox_matched" &&
-      latestSession.method === "nin" &&
-      latestSession.provider === "ninja" &&
-      latestSession.consentVersion ===
-        "scouch-sandbox-demo-v1" &&
-      latestSession.consentedAt &&
-      !latestSession.consentWithdrawnAt &&
-      latestSession.identityRevisionAtStart ===
-        (user.identityRevision ?? 0) &&
-      latestSession.accountLifecycleRevisionAtStart ===
-        (user.accountLifecycleRevision ?? 0)
-    );
+    const eligibility = await evaluateSandboxEligibility({ user });
+    const simulatedMatch =
+      eligibility.eligible && eligibility.mode === "sandbox_demo";
 
     return res.status(200).json({
       success: true,
@@ -695,7 +962,10 @@ export const getDemoBookingVerification = async (req, res) => {
         environment: "sandbox_demo",
         status: simulatedMatch
           ? "simulated_match"
-          : "not_ready",
+          : eligibility.mode === "not_required"
+            ? "not_required"
+            : "not_ready",
+        reason: eligibility.reason,
         canDisplayDemoMatch: simulatedMatch,
         source: "ninja_sandbox",
         visualOnly: true,

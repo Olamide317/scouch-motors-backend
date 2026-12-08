@@ -430,6 +430,20 @@ export const startSandboxVerification = async (req, res) => {
           };
         }
 
+        if (
+          cycle.identityRevisionAtStart !== (user.identityRevision ?? 0) ||
+          cycle.accountLifecycleRevisionAtStart !==
+            (user.accountLifecycleRevision ?? 0)
+        ) {
+          return {
+            code: 409,
+            body: {
+              success: false,
+              message: "Verification cycle or account has changed.",
+            },
+          };
+        }
+
         let existingSession = await VerificationSession.findOne({
           cycle: cycle._id,
         })

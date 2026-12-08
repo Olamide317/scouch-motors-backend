@@ -115,6 +115,7 @@ async function run() {
       model: `Camry-${runTag}`,
       year: 2024,
       category: "sedan",
+      registrationNumber: `P2B-${runTag.slice(-8).toUpperCase()}`,
       transmission: "automatic",
       fuelType: "petrol",
       seats: 5,

@@ -258,6 +258,23 @@ function assertBookingMatchesPayment(booking, payment) {
   }
 }
 
+function buildUnsettledSuccessResponse(payment, booking, lock) {
+  return {
+    outcome: "success_unsettled",
+    idempotent: true,
+    bookingUpdated: false,
+    bookingConfirmed: false,
+    lockConverted: false,
+    lockReleased: false,
+    reconciliationRequired: false,
+    reconciliationReason: null,
+    payment: summarizePayment(payment),
+    booking: summarizeBooking(booking),
+    lock: summarizeLock(lock),
+    realCheckoutAuthorized: false,
+  };
+}
+
 function buildAlreadySettledResponse(payment, booking, lock) {
   if (payment.settlementStatus === "confirmed") {
     return {
@@ -551,20 +568,11 @@ export async function settleVerifiedPaystackPayment({
               .lean(),
           ]);
 
-          return {
-            outcome: "success_unsettled",
-            idempotent: true,
-            bookingUpdated: false,
-            bookingConfirmed: false,
-            lockConverted: false,
-            lockReleased: false,
-            reconciliationRequired: false,
-            reconciliationReason: null,
-            payment: summarizePayment(payment),
-            booking: summarizeBooking(existingBooking),
-            lock: summarizeLock(existingLock),
-            realCheckoutAuthorized: false,
-          };
+          return buildUnsettledSuccessResponse(
+            payment,
+            existingBooking,
+            existingLock,
+          );
         }
 
         const updatedPayment = await Payment.findOneAndUpdate(
@@ -635,7 +643,11 @@ export async function settleVerifiedPaystackPayment({
               .lean(),
           ]);
 
-          return buildAlreadySettledResponse(payment, existingBooking, existingLock);
+          return buildUnsettledSuccessResponse(
+            payment,
+            existingBooking,
+            existingLock,
+          );
         }
 
         const wasAlreadyTerminal =

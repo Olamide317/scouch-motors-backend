@@ -1,6 +1,7 @@
 import "dotenv/config";
 import app from "./app.js";
 import connectDB, { isAiStudioPreviewMode } from "./config/db.js";
+import { validatePaystackTestCallbackConfig } from "./services/paystackService.js";
 import { startVehicleImageCleanupWorker } from "./services/vehicleImageCleanupService.js";
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -8,6 +9,8 @@ const HOST = "0.0.0.0";
 
 const startServer = async () => {
   try {
+    validatePaystackTestCallbackConfig();
+
     const previewMode = isAiStudioPreviewMode();
     const dbConnected = await connectDB({
       allowOfflineInPreview: previewMode,

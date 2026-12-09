@@ -1,5 +1,111 @@
 const PAYSTACK_API_URL = "https://api.paystack.co";
 
+export const DEFAULT_LOCAL_PAYSTACK_TEST_CALLBACK_URL =
+  "http://localhost:5173/payments/test/result";
+
+const LOCAL_CALLBACK_HOSTS = new Set(["localhost", "127.0.0.1"]);
+
+function normalizeCallbackUrlEntry(rawUrl, label) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    throw new Error(`${label} must be a non-empty URL.`);
+  }
+
+  let parsed;
+
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`${label} is not a valid URL.`);
+  }
+
+  if (parsed.username || parsed.password || parsed.hash) {
+    throw new Error(
+      `${label} must not contain embedded credentials or URL fragments.`,
+    );
+  }
+
+  const isLocalHost = LOCAL_CALLBACK_HOSTS.has(parsed.hostname);
+
+  if (parsed.protocol === "http:") {
+    if (!isLocalHost) {
+      throw new Error(
+        `${label} must use https:// for non-local hosts.`,
+      );
+    }
+  } else if (parsed.protocol !== "https:") {
+    throw new Error(`${label} must use http:// (localhost) or https://.`);
+  }
+
+  return `${parsed.origin}${parsed.pathname}${parsed.search}`;
+}
+
+export function buildPaystackTestCallbackAllowlist(
+  allowlistRaw = process.env.PAYSTACK_TEST_CALLBACK_ALLOWLIST,
+) {
+  const allowed = new Set([DEFAULT_LOCAL_PAYSTACK_TEST_CALLBACK_URL]);
+
+  if (typeof allowlistRaw === "string" && allowlistRaw.trim()) {
+    const entries = allowlistRaw
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+
+    for (const entry of entries) {
+      allowed.add(
+        normalizeCallbackUrlEntry(entry, "PAYSTACK_TEST_CALLBACK_ALLOWLIST entry"),
+      );
+    }
+  }
+
+  return allowed;
+}
+
+export function resolvePaystackTestCallbackUrl({
+  callbackUrl = process.env.PAYSTACK_TEST_CALLBACK_URL,
+  allowlistRaw = process.env.PAYSTACK_TEST_CALLBACK_ALLOWLIST,
+  nodeEnv = process.env.NODE_ENV,
+} = {}) {
+  if (nodeEnv === "production") {
+    throw new Error("Paystack test callback configuration is disabled in production.");
+  }
+
+  const allowlist = buildPaystackTestCallbackAllowlist(allowlistRaw);
+
+  if (typeof callbackUrl !== "string" || !callbackUrl.trim()) {
+    throw new Error("PAYSTACK_TEST_CALLBACK_URL is required.");
+  }
+
+  const normalizedCallback = normalizeCallbackUrlEntry(
+    callbackUrl,
+    "PAYSTACK_TEST_CALLBACK_URL",
+  );
+
+  if (!allowlist.has(normalizedCallback)) {
+    throw new Error(
+      "PAYSTACK_TEST_CALLBACK_URL is not in the permitted callback allowlist.",
+    );
+  }
+
+  return normalizedCallback;
+}
+
+export function validatePaystackTestCallbackConfig() {
+  // Always validate explicit allowlist syntax even when demo checkout is off.
+  buildPaystackTestCallbackAllowlist();
+
+  const hasCallback = Boolean(process.env.PAYSTACK_TEST_CALLBACK_URL?.trim());
+  const testModeActive =
+    process.env.NODE_ENV !== "production" &&
+    process.env.ENABLE_VERIFICATION_SANDBOX_DEMO === "true" &&
+    Boolean(process.env.PAYSTACK_SECRET_KEY?.trim());
+
+  if (hasCallback || testModeActive) {
+    return resolvePaystackTestCallbackUrl();
+  }
+
+  return null;
+}
+
 function getPaystackKey() {
   const key = process.env.PAYSTACK_SECRET_KEY;
 
@@ -54,11 +160,7 @@ export async function initializePaystackTransaction({
     throw new Error("Invalid payment reference");
   }
 
-  const callbackUrl = process.env.PAYSTACK_TEST_CALLBACK_URL;
-
-  if (callbackUrl !== "http://localhost:5173/payments/test/result") {
-    throw new Error("Invalid local Paystack test callback URL.");
-  }
+  const callbackUrl = resolvePaystackTestCallbackUrl();
 
   const data = await paystackRequest("/transaction/initialize", {
     method: "POST",

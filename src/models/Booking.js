@@ -254,6 +254,28 @@ const bookingSchema = new mongoose.Schema(
       default: null,
     },
 
+    startedAt: {
+      type: Date,
+      default: null,
+    },
+
+    startedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+
+    completedAt: {
+      type: Date,
+      default: null,
+    },
+
+    completedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+
     paidAt: {
       type: Date,
       default: null,

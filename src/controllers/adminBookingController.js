@@ -93,7 +93,7 @@ export const getAdminBookings = async (req, res) => {
     const [bookings, total] = await Promise.all([
       Booking.find(filter)
         .select(
-          "customer vehicle rentalPeriod pricing status verificationStatus paymentStatus holdExpiresAt confirmedAt paidAt confirmedPaymentReference reconciliationStatus reconciliationReason reconciliationPaymentReference reconciliationRecordedAt reviewedBy reviewedAt rejectionReason cancelledAt cancelledBy cancellationReason createdAt"
+          "customer vehicle rentalPeriod pricing status verificationStatus paymentStatus holdExpiresAt confirmedAt startedAt startedBy completedAt completedBy paidAt confirmedPaymentReference reconciliationStatus reconciliationReason reconciliationPaymentReference reconciliationRecordedAt reviewedBy reviewedAt rejectionReason cancelledAt cancelledBy cancellationReason createdAt"
         )
         .populate({
           path: "customer",
@@ -537,3 +537,163 @@ export const cancelAdminBooking = async (req, res) => {
     await session.endSession();
   }
 };
+
+const OPERATIONAL_BOOKING_SELECT =
+  "customer vehicle rentalPeriod pricing status verificationStatus paymentStatus holdExpiresAt confirmedAt startedAt startedBy completedAt completedBy paidAt confirmedPaymentReference reconciliationStatus";
+
+const transitionOperationalStatus =
+  ({
+    expectedFromStatus,
+    targetStatus,
+    timestampField,
+    actorField,
+    alreadyMessage,
+    invalidTransitionMessage,
+    successMessage,
+  }) =>
+  async (req, res) => {
+    const { id } = req.params;
+
+    if (!isValidId(id)) {
+      return res.status(StatusCodes.BAD_REQUEST).json({
+        success: false,
+        message: "Invalid booking ID",
+      });
+    }
+
+    try {
+      const booking = await Booking.findById(id)
+        .select(OPERATIONAL_BOOKING_SELECT)
+        .lean();
+
+      if (!booking) {
+        return res.status(StatusCodes.NOT_FOUND).json({
+          success: false,
+          message: "Booking not found",
+        });
+      }
+
+      if (String(booking.customer) === String(req.user._id)) {
+        return res.status(StatusCodes.FORBIDDEN).json({
+          success: false,
+          message:
+            "You cannot perform operational transitions on your own booking",
+        });
+      }
+
+      // Idempotent repeat of an already completed operational transition
+      if (booking.status === targetStatus) {
+        return res.status(StatusCodes.OK).json({
+          success: true,
+          idempotent: true,
+          message: alreadyMessage,
+          booking,
+        });
+      }
+
+      if (booking.status !== expectedFromStatus) {
+        return res.status(StatusCodes.CONFLICT).json({
+          success: false,
+          message: invalidTransitionMessage,
+        });
+      }
+
+      if (booking.paymentStatus !== "paid") {
+        return res.status(StatusCodes.CONFLICT).json({
+          success: false,
+          message: "Unpaid or unconfirmed bookings cannot progress operationally",
+        });
+      }
+
+      const refundedOrUnsuccessful = await Payment.exists({
+        booking: booking._id,
+        status: "refunded",
+      });
+
+      if (refundedOrUnsuccessful) {
+        return res.status(StatusCodes.CONFLICT).json({
+          success: false,
+          message: "Refunded bookings cannot progress operationally",
+        });
+      }
+
+      const now = new Date();
+      const updatedBooking = await Booking.findOneAndUpdate(
+        {
+          _id: booking._id,
+          status: expectedFromStatus,
+          paymentStatus: "paid",
+        },
+        {
+          $set: {
+            status: targetStatus,
+            [timestampField]: now,
+            [actorField]: req.user._id,
+          },
+        },
+        {
+          returnDocument: "after",
+          runValidators: true,
+        },
+      )
+        .select(OPERATIONAL_BOOKING_SELECT)
+        .lean();
+
+      if (!updatedBooking) {
+        // Check whether a concurrent identical transition succeeded
+        const latest = await Booking.findById(booking._id)
+          .select(OPERATIONAL_BOOKING_SELECT)
+          .lean();
+
+        if (latest?.status === targetStatus) {
+          return res.status(StatusCodes.OK).json({
+            success: true,
+            idempotent: true,
+            message: alreadyMessage,
+            booking: latest,
+          });
+        }
+
+        return res.status(StatusCodes.CONFLICT).json({
+          success: false,
+          message: "Booking status changed concurrently during operational transition",
+        });
+      }
+
+      return res.status(StatusCodes.OK).json({
+        success: true,
+        idempotent: false,
+        message: successMessage,
+        booking: updatedBooking,
+      });
+    } catch (error) {
+      console.error(`Operational transition to ${targetStatus} error:`, error);
+
+      return res.status(StatusCodes.INTERNAL_SERVER_ERROR).json({
+        success: false,
+        message: "Unable to update operational booking status",
+      });
+    }
+  };
+
+// PATCH /api/admin/bookings/:id/start (confirmed -> in_progress)
+export const startBooking = transitionOperationalStatus({
+  expectedFromStatus: "confirmed",
+  targetStatus: "in_progress",
+  timestampField: "startedAt",
+  actorField: "startedBy",
+  alreadyMessage: "Booking is already in progress",
+  invalidTransitionMessage: "Only confirmed, paid bookings can move to in_progress",
+  successMessage: "Booking marked as in progress",
+});
+
+// PATCH /api/admin/bookings/:id/complete (in_progress -> completed)
+export const completeBooking = transitionOperationalStatus({
+  expectedFromStatus: "in_progress",
+  targetStatus: "completed",
+  timestampField: "completedAt",
+  actorField: "completedBy",
+  alreadyMessage: "Booking is already completed",
+  invalidTransitionMessage: "Only in_progress bookings can be marked as completed",
+  successMessage: "Booking marked as completed",
+});

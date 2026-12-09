@@ -11,7 +11,7 @@ import VerificationAuditEvent from "../models/VerificationAuditEvent.js";
 
 import { transitionSessionLifecycle } from "../services/verificationStateService.js";
 
-const TEST_DATABASE = `scouch_verification_state_test_${randomUUID().replaceAll("-", "")}`;
+const TEST_DATABASE = `scouch_ver_st_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
 
 test("Verification state service integration", async (t) => {
   let userId = null;

@@ -5,7 +5,10 @@ import Booking from "../models/Booking.js";
 import CheckoutLock from "../models/CheckoutLock.js";
 import Payment from "../models/Payment.js";
 import Vehicle from "../models/Vehicle.js";
-import { UNRESOLVED_PAYMENT_STATUSES } from "./checkoutLockService.js";
+import {
+  UNRESOLVED_PAYMENT_STATUSES,
+  findBlockingCheckoutConflict,
+} from "./checkoutLockService.js";
 import { verifyPaystackTransaction } from "./paystackService.js";
 
 const REFERENCE_PATTERN = /^[A-Za-z0-9.=-]{1,100}$/;
@@ -691,7 +694,7 @@ export async function settleVerifiedPaystackPayment({
         ]);
 
         let lockReleased = false;
-        let currentLock = null;
+        let currentLock;
         let currentBooking = booking;
         let bookingUpdated = false;
 
@@ -1233,4 +1236,698 @@ export async function verifyAndSettleTestPayment({
     expectedBookingId,
     now,
   });
+}
+
+async function detectAdminReconciliationConflict({
+  payment,
+  booking,
+  vehicle,
+  lock,
+  now,
+  session,
+}) {
+  if (booking.status === "confirmed") {
+    return RECONCILIATION_REASONS.BOOKING_ALREADY_CONFIRMED;
+  }
+
+  if (booking.status !== "awaiting_payment") {
+    return RECONCILIATION_REASONS.BOOKING_NOT_AWAITING_PAYMENT;
+  }
+
+  if (booking.paymentStatus === "paid" || booking.paymentStatus === "refunded") {
+    return RECONCILIATION_REASONS.BOOKING_PAYMENT_STATUS_CONFLICT;
+  }
+
+  const otherSuccessfulPayment = await Payment.exists({
+    booking: booking._id,
+    _id: { $ne: payment._id },
+    status: "success",
+  }).session(session);
+
+  if (otherSuccessfulPayment) {
+    return RECONCILIATION_REASONS.DUPLICATE_SUCCESSFUL_PAYMENT;
+  }
+
+  const pickupAt = booking.rentalPeriod?.pickupAt;
+  const returnAt = booking.rentalPeriod?.returnAt;
+  const hasValidDates =
+    pickupAt instanceof Date &&
+    returnAt instanceof Date &&
+    !Number.isNaN(pickupAt.getTime()) &&
+    !Number.isNaN(returnAt.getTime()) &&
+    returnAt > pickupAt;
+
+  if (!hasValidDates || pickupAt <= now) {
+    return RECONCILIATION_REASONS.PICKUP_TIME_PASSED;
+  }
+
+  const conflictingReservation = await Booking.exists({
+    vehicle: booking.vehicle,
+    _id: { $ne: booking._id },
+    status: { $in: ["confirmed", "in_progress"] },
+    "rentalPeriod.pickupAt": { $lt: returnAt },
+    "rentalPeriod.returnAt": { $gt: pickupAt },
+  }).session(session);
+
+  if (conflictingReservation) {
+    return RECONCILIATION_REASONS.CONFLICTING_RESERVATION;
+  }
+
+  const conflictingBlock = await AvailabilityBlock.exists({
+    vehicle: booking.vehicle,
+    isActive: true,
+    startAt: { $lt: returnAt },
+    endAt: { $gt: pickupAt },
+  }).session(session);
+
+  if (conflictingBlock) {
+    return RECONCILIATION_REASONS.CONFLICTING_AVAILABILITY_BLOCK;
+  }
+
+  if (
+    !vehicle ||
+    !vehicle.isActive ||
+    vehicle.operationalStatus !== "available"
+  ) {
+    return RECONCILIATION_REASONS.VEHICLE_UNAVAILABLE;
+  }
+
+  const blockingConflict = await findBlockingCheckoutConflict({
+    vehicleId: booking.vehicle,
+    pickupAt,
+    returnAt,
+    excludeBookingId: booking._id,
+    now,
+    session,
+  });
+
+  if (blockingConflict.blocked) {
+    return RECONCILIATION_REASONS.CONFLICTING_CHECKOUT_LOCK;
+  }
+
+  if (lock) {
+    if (
+      String(lock.customer) !== String(payment.customer) ||
+      String(lock.vehicle) !== String(booking.vehicle)
+    ) {
+      return RECONCILIATION_REASONS.LOCK_ASSOCIATION_MISMATCH;
+    }
+
+    if (lock.status === "converted") {
+      return RECONCILIATION_REASONS.LOCK_ALREADY_CONVERTED;
+    }
+
+    if (!["active", "released"].includes(lock.status)) {
+      return RECONCILIATION_REASONS.LOCK_NOT_ACTIVE;
+    }
+
+    // If a newer unexpired checkout lock exists on this same booking with a
+    // different lockToken, refuse to hijack the newer attempt's lock.
+    if (
+      lock.status === "active" &&
+      lock.expiresAt instanceof Date &&
+      lock.expiresAt > now &&
+      payment.checkoutLockToken &&
+      lock.lockToken !== payment.checkoutLockToken
+    ) {
+      return RECONCILIATION_REASONS.LOCK_TOKEN_MISMATCH;
+    }
+
+    const lockPickup = lock.rentalPeriod?.pickupAt;
+    const lockReturn = lock.rentalPeriod?.returnAt;
+
+    if (
+      !(lockPickup instanceof Date) ||
+      !(lockReturn instanceof Date) ||
+      lockPickup.getTime() !== pickupAt.getTime() ||
+      lockReturn.getTime() !== returnAt.getTime()
+    ) {
+      return RECONCILIATION_REASONS.LOCK_PERIOD_MISMATCH;
+    }
+  }
+
+  return null;
+}
+
+const VALID_ADMIN_RECONCILIATION_ACTIONS = new Set([
+  "confirm_reservation",
+  "preserve_unresolved",
+]);
+
+/**
+ * Auditable administrator reconciliation workflow for test-mode payments.
+ *
+ * - Always verifies the transaction with Paystack before mutating unresolved
+ *   or flagged reconciliation records.
+ * - Rechecks booking ownership, amount, vehicle readiness, overlapping
+ *   reservations/blocks/locks, and checkout-lock state inside a snapshot txn.
+ * - Never confirms a booking solely on admin click; conflicts keep the case
+ *   flagged as reconciliation_required and append an audit entry.
+ */
+export async function reconcilePaymentAsAdmin({
+  reference,
+  adminId,
+  action = "confirm_reservation",
+  reason = "",
+  verifyTransaction = verifyPaystackTransaction,
+  now = null,
+}) {
+  if (process.env.NODE_ENV === "production") {
+    throw new PaymentSettlementError(
+      "Test payment reconciliation is disabled in production.",
+      403,
+      "production_disabled",
+    );
+  }
+
+  if (typeof reference !== "string" || !REFERENCE_PATTERN.test(reference)) {
+    throw new PaymentSettlementError(
+      "Invalid payment reference.",
+      400,
+      "invalid_reference",
+    );
+  }
+
+  if (!/^[a-fA-F0-9]{24}$/.test(String(adminId ?? ""))) {
+    throw new PaymentSettlementError(
+      "Valid administrator identity is required.",
+      403,
+      "invalid_admin",
+    );
+  }
+
+  if (!VALID_ADMIN_RECONCILIATION_ACTIONS.has(action)) {
+    throw new PaymentSettlementError(
+      "Invalid reconciliation action. Use confirm_reservation or preserve_unresolved.",
+      400,
+      "invalid_reconciliation_action",
+    );
+  }
+
+  if (typeof reason !== "string" || reason.trim().length > 500) {
+    throw new PaymentSettlementError(
+      "Reconciliation reason must be a string up to 500 characters.",
+      400,
+      "invalid_reconciliation_reason",
+    );
+  }
+
+  const trimmedReason = reason.trim();
+
+  const preflightPayment = await Payment.findOne({
+    reference,
+    provider: "paystack",
+    environment: "test",
+  }).lean();
+
+  if (!preflightPayment) {
+    throw new PaymentSettlementError(
+      "Payment not found.",
+      404,
+      "payment_not_found",
+    );
+  }
+
+  if (!isValidPaymentRecord(preflightPayment)) {
+    throw new PaymentSettlementError(
+      "Payment record is incomplete or invalid.",
+      409,
+      "incomplete_payment_record",
+    );
+  }
+
+  if (preflightPayment.status === "refunded") {
+    throw new PaymentSettlementError(
+      "Refunded payments cannot be reconciled into confirmation.",
+      409,
+      "payment_already_refunded",
+    );
+  }
+
+  // Idempotent return when this payment was already durably confirmed.
+  if (
+    preflightPayment.status === "success" &&
+    preflightPayment.settlementStatus === "confirmed"
+  ) {
+    const [existingBooking, existingLock] = await Promise.all([
+      Booking.findById(preflightPayment.booking).select(BOOKING_SELECT).lean(),
+      CheckoutLock.findOne({ booking: preflightPayment.booking })
+        .select("_id status expiresAt releasedAt convertedAt")
+        .lean(),
+    ]);
+
+    return {
+      ...buildAlreadySettledResponse(preflightPayment, existingBooking, existingLock),
+      conflictBlockedConfirmation: false,
+      auditEntry:
+        preflightPayment.reconciliationAudit?.[
+          preflightPayment.reconciliationAudit.length - 1
+        ] ?? null,
+    };
+  }
+
+  // Always verify against Paystack outside any MongoDB transaction first.
+  const verifiedTransaction = await verifyTransaction(reference);
+  assertProviderMatchesPayment(preflightPayment, verifiedTransaction);
+
+  const nextStatus = normalizePaystackStatus(verifiedTransaction.status);
+
+  // If Paystack no longer confirms success on an already-flagged payment,
+  // never overwrite local reconciliation evidence.
+  if (
+    preflightPayment.settlementStatus === "reconciliation_required" &&
+    nextStatus !== "success"
+  ) {
+    throw new PaymentSettlementError(
+      "Paystack verification did not return a successful status for this flagged payment.",
+      409,
+      "provider_status_conflict",
+    );
+  }
+
+  // For unsettled (created/initialized/pending/failed/abandoned) payments whose
+  // authoritative Paystack status is not success, settle via the shared service
+  // and record an administrative verification audit entry when state changed.
+  if (nextStatus !== "success") {
+    const settled = await settleVerifiedPaystackPayment({
+      reference,
+      verifiedTransaction,
+      now,
+    });
+
+    const recordedAt = now instanceof Date ? now : new Date();
+    const auditEntry = {
+      admin: adminId,
+      action: "verify_status",
+      reason: trimmedReason || "Admin verified unresolved payment status",
+      outcome: settled.outcome,
+      conflictReason: null,
+      previousSettlementStatus: preflightPayment.settlementStatus ?? "unsettled",
+      previousBookingStatus: settled.booking?.status ?? null,
+      resultingBookingStatus: settled.booking?.status ?? null,
+      recordedAt,
+    };
+
+    if (!settled.idempotent) {
+      await Payment.updateOne(
+        { _id: preflightPayment._id },
+        { $push: { reconciliationAudit: auditEntry } },
+      );
+    }
+
+    return {
+      ...settled,
+      conflictBlockedConfirmation: false,
+      auditEntry,
+    };
+  }
+
+  const session = await mongoose.startSession();
+
+  try {
+    return await session.withTransaction(async () => {
+      const effectiveNow = now instanceof Date ? now : new Date();
+
+      const payment = await Payment.findOne({
+        reference,
+        provider: "paystack",
+        environment: "test",
+      })
+        .session(session)
+        .lean();
+
+      if (!payment) {
+        throw new PaymentSettlementError(
+          "Payment not found.",
+          404,
+          "payment_not_found",
+        );
+      }
+
+      if (
+        payment.status === "success" &&
+        payment.settlementStatus === "confirmed"
+      ) {
+        const [existingBooking, existingLock] = await Promise.all([
+          Booking.findById(payment.booking).select(BOOKING_SELECT).session(session).lean(),
+          CheckoutLock.findOne({ booking: payment.booking })
+            .select("_id status expiresAt releasedAt convertedAt")
+            .session(session)
+            .lean(),
+        ]);
+
+        return {
+          ...buildAlreadySettledResponse(payment, existingBooking, existingLock),
+          conflictBlockedConfirmation: false,
+          auditEntry:
+            payment.reconciliationAudit?.[
+              payment.reconciliationAudit.length - 1
+            ] ?? null,
+        };
+      }
+
+      const booking = await Booking.findById(payment.booking)
+        .select(BOOKING_SELECT)
+        .session(session)
+        .lean();
+
+      assertBookingMatchesPayment(booking, payment);
+
+      const effectivePaidAt = parsePaidAt(
+        verifiedTransaction.paidAt,
+        payment.paidAt ?? effectiveNow,
+      );
+
+      // Recovery guard if this exact payment already confirmed the booking.
+      if (
+        booking.status === "confirmed" &&
+        booking.confirmedPaymentReference === payment.reference
+      ) {
+        const harmonizedPayment = await Payment.findOneAndUpdate(
+          { _id: payment._id },
+          {
+            $set: {
+              status: "success",
+              settlementStatus: "confirmed",
+              reconciliationStatus: "none",
+              reconciliationReason: "",
+              reconciliationRecordedAt: null,
+              reconciliationContext: null,
+              verifiedAt: payment.verifiedAt ?? effectiveNow,
+              paidAt: effectivePaidAt,
+              settledAt: payment.settledAt ?? booking.confirmedAt ?? effectiveNow,
+              ...(verifiedTransaction.providerTransactionId
+                ? { providerTransactionId: String(verifiedTransaction.providerTransactionId) }
+                : {}),
+            },
+          },
+          { session, returnDocument: "after", runValidators: true },
+        ).lean();
+
+        const currentLock = await CheckoutLock.findOne({
+          booking: booking._id,
+        })
+          .select("_id status expiresAt releasedAt convertedAt")
+          .session(session)
+          .lean();
+
+        return {
+          ...buildAlreadySettledResponse(
+            harmonizedPayment ?? payment,
+            booking,
+            currentLock,
+          ),
+          conflictBlockedConfirmation: false,
+          auditEntry:
+            (harmonizedPayment ?? payment).reconciliationAudit?.[
+              (harmonizedPayment ?? payment).reconciliationAudit.length - 1
+            ] ?? null,
+        };
+      }
+
+      const vehicle = await Vehicle.findOneAndUpdate(
+        { _id: booking.vehicle },
+        { $inc: { availabilityRevision: 1 } },
+        { session, returnDocument: "after" },
+      )
+        .select("_id isActive operationalStatus")
+        .lean();
+
+      const lock = await CheckoutLock.findOne({
+        booking: booking._id,
+      })
+        .session(session)
+        .lean();
+
+      const conflictReason = await detectAdminReconciliationConflict({
+        payment,
+        booking,
+        vehicle,
+        lock,
+        now: effectiveNow,
+        session,
+      });
+
+      if (action === "preserve_unresolved" || conflictReason !== null) {
+        const finalReason =
+          conflictReason ||
+          payment.reconciliationReason ||
+          "reconciliation_required";
+
+        const latestAudit =
+          payment.reconciliationAudit?.[payment.reconciliationAudit.length - 1] ??
+          null;
+
+        const isIdempotentPreserve =
+          action === "preserve_unresolved" &&
+          payment.status === "success" &&
+          payment.settlementStatus === "reconciliation_required" &&
+          payment.reconciliationStatus === "required" &&
+          payment.reconciliationReason === finalReason &&
+          latestAudit &&
+          String(latestAudit.admin) === String(adminId) &&
+          latestAudit.action === "preserve_unresolved" &&
+          latestAudit.reason === trimmedReason;
+
+        if (isIdempotentPreserve) {
+          return {
+            outcome: "reconciliation_required",
+            conflictBlockedConfirmation: false,
+            idempotent: true,
+            bookingUpdated: false,
+            bookingConfirmed: false,
+            lockConverted: false,
+            lockReleased: false,
+            reconciliationRequired: true,
+            reconciliationReason: finalReason,
+            auditEntry: latestAudit,
+            payment: summarizePayment(payment),
+            booking: summarizeBooking(booking),
+            lock: summarizeLock(lock),
+            realCheckoutAuthorized: false,
+          };
+        }
+
+        const auditEntry = {
+          admin: adminId,
+          action,
+          reason: trimmedReason,
+          outcome: "preserved_unresolved",
+          conflictReason: conflictReason ?? (payment.reconciliationReason || null),
+          previousSettlementStatus: payment.settlementStatus ?? "unsettled",
+          previousBookingStatus: booking.status,
+          resultingBookingStatus: booking.status,
+          recordedAt: effectiveNow,
+        };
+
+        const reconciliationContext = {
+          lockId: lock?._id ?? null,
+          lockStatus: lock?.status ?? "missing",
+          lockExpiresAt: lock?.expiresAt ?? null,
+          bookingStatus: booking.status,
+        };
+
+        const preservedPayment = await Payment.findOneAndUpdate(
+          {
+            _id: payment._id,
+            settlementStatus: { $ne: "confirmed" },
+          },
+          {
+            $set: {
+              status: "success",
+              settlementStatus: "reconciliation_required",
+              reconciliationStatus: "required",
+              reconciliationReason: finalReason,
+              reconciliationRecordedAt:
+                payment.reconciliationRecordedAt ?? effectiveNow,
+              reconciliationContext,
+              verifiedAt: payment.verifiedAt ?? effectiveNow,
+              paidAt: effectivePaidAt,
+              ...(verifiedTransaction.providerTransactionId
+                ? {
+                    providerTransactionId: String(
+                      verifiedTransaction.providerTransactionId,
+                    ),
+                  }
+                : {}),
+            },
+            $push: {
+              reconciliationAudit: auditEntry,
+            },
+          },
+          { session, returnDocument: "after", runValidators: true },
+        ).lean();
+
+        const updatedBooking = await Booking.findOneAndUpdate(
+          {
+            _id: booking._id,
+            customer: payment.customer,
+          },
+          {
+            $set: {
+              reconciliationStatus: "required",
+              reconciliationReason: finalReason,
+              reconciliationPaymentReference: payment.reference,
+              reconciliationRecordedAt:
+                booking.reconciliationRecordedAt ?? effectiveNow,
+            },
+          },
+          { session, returnDocument: "after", runValidators: true },
+        )
+          .select(BOOKING_SELECT)
+          .lean();
+
+        return {
+          outcome: "reconciliation_required",
+          conflictBlockedConfirmation:
+            action === "confirm_reservation" && conflictReason !== null,
+          idempotent: false,
+          bookingUpdated: false,
+          bookingConfirmed: false,
+          lockConverted: false,
+          lockReleased: false,
+          reconciliationRequired: true,
+          reconciliationReason: finalReason,
+          auditEntry,
+          payment: summarizePayment(preservedPayment ?? payment),
+          booking: summarizeBooking(updatedBooking ?? booking),
+          lock: summarizeLock(lock),
+          realCheckoutAuthorized: false,
+        };
+      }
+
+      // Safe resolution path: confirm the reservation cleanly.
+      let convertedLock = null;
+      if (lock) {
+        convertedLock = await CheckoutLock.findOneAndUpdate(
+          {
+            _id: lock._id,
+            booking: booking._id,
+            customer: payment.customer,
+            status: { $in: ["active", "released"] },
+          },
+          {
+            $set: {
+              status: "converted",
+              convertedAt: effectiveNow,
+              convertedPaymentReference: payment.reference,
+            },
+          },
+          { session, returnDocument: "after", runValidators: true },
+        ).lean();
+
+        if (!convertedLock) {
+          throw new PaymentSettlementError(
+            "Checkout lock could not be converted atomically during reconciliation.",
+            409,
+            "lock_conversion_conflict",
+          );
+        }
+      }
+
+      const auditEntry = {
+        admin: adminId,
+        action: "confirm_reservation",
+        reason: trimmedReason,
+        outcome: "confirmed",
+        conflictReason: null,
+        previousSettlementStatus: payment.settlementStatus ?? "unsettled",
+        previousBookingStatus: booking.status,
+        resultingBookingStatus: "confirmed",
+        recordedAt: effectiveNow,
+      };
+
+      const settledPayment = await Payment.findOneAndUpdate(
+        {
+          _id: payment._id,
+          settlementStatus: { $ne: "confirmed" },
+        },
+        {
+          $set: {
+            status: "success",
+            settlementStatus: "confirmed",
+            reconciliationStatus: "none",
+            reconciliationReason: "",
+            reconciliationRecordedAt: null,
+            reconciliationContext: null,
+            verifiedAt: payment.verifiedAt ?? effectiveNow,
+            paidAt: effectivePaidAt,
+            settledAt: effectiveNow,
+            ...(verifiedTransaction.providerTransactionId
+              ? {
+                  providerTransactionId: String(
+                    verifiedTransaction.providerTransactionId,
+                  ),
+                }
+              : {}),
+          },
+          $push: {
+            reconciliationAudit: auditEntry,
+          },
+        },
+        { session, returnDocument: "after", runValidators: true },
+      ).lean();
+
+      if (!settledPayment) {
+        throw new PaymentSettlementError(
+          "Payment settlement state changed concurrently during reconciliation.",
+          409,
+          "concurrent_settlement_conflict",
+        );
+      }
+
+      const confirmedBooking = await Booking.findOneAndUpdate(
+        {
+          _id: booking._id,
+          customer: payment.customer,
+          status: "awaiting_payment",
+          paymentStatus: { $in: ["unpaid", "pending", "failed"] },
+        },
+        {
+          $set: {
+            status: "confirmed",
+            paymentStatus: "paid",
+            confirmedAt: effectiveNow,
+            paidAt: effectivePaidAt,
+            confirmedPaymentReference: payment.reference,
+            holdExpiresAt: null,
+            reconciliationStatus: "none",
+            reconciliationReason: "",
+            reconciliationPaymentReference: null,
+            reconciliationRecordedAt: null,
+          },
+        },
+        { session, returnDocument: "after", runValidators: true },
+      )
+        .select(BOOKING_SELECT)
+        .lean();
+
+      if (!confirmedBooking) {
+        throw new PaymentSettlementError(
+          "Booking could not be confirmed atomically during reconciliation.",
+          409,
+          "booking_confirmation_conflict",
+        );
+      }
+
+      return {
+        outcome: "confirmed",
+        conflictBlockedConfirmation: false,
+        idempotent: false,
+        bookingUpdated: true,
+        bookingConfirmed: true,
+        lockConverted: Boolean(convertedLock),
+        lockReleased: false,
+        reconciliationRequired: false,
+        reconciliationReason: null,
+        auditEntry,
+        payment: summarizePayment(settledPayment),
+        booking: summarizeBooking(confirmedBooking),
+        lock: summarizeLock(convertedLock),
+        realCheckoutAuthorized: false,
+      };
+    }, TRANSACTION_OPTIONS);
+  } finally {
+    await session.endSession();
+  }
 }

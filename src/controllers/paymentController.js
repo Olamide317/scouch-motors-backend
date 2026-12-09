@@ -12,10 +12,12 @@ import {
 } from "../services/checkoutLockService.js";
 import {
   verifyAndSettleTestPayment,
+  reconcilePaymentAsAdmin,
   PaymentVerificationError,
 } from "../services/paymentSettlementService.js";
 import {
   initializePaystackTransaction,
+  resolvePaystackTestCallbackUrl,
 } from "../services/paystackService.js";
 
 const isValidId = (id) =>
@@ -167,10 +169,11 @@ export const initializeTestPayment = async (req, res) => {
     }
 
     // Only admin-approved bookings transitioned to awaiting_payment
-    // may initialize a test payment.
+    // may initialize a test payment. ("pending" is permitted here so an
+    // existing open payment attempt can still be reused cleanly.)
     if (
       booking.status !== "awaiting_payment" ||
-      !["unpaid", "failed"].includes(booking.paymentStatus)
+      !["unpaid", "pending", "failed"].includes(booking.paymentStatus)
     ) {
       return res.status(409).json({
         success: false,
@@ -228,85 +231,243 @@ export const initializeTestPayment = async (req, res) => {
       });
     }
 
+    // Validate the configured test callback URL before reserving any Payment record.
+    try {
+      resolvePaystackTestCallbackUrl();
+    } catch (_error) {
+      return res.status(503).json({
+        success: false,
+        message: "Authorized Paystack test callback configuration is required.",
+      });
+    }
+
     // Ensure MongoDB indexes have been initialized once.
     await ensurePaymentIndexes();
 
-    // Do not issue another test charge after success.
-    const successfulPayment = await Payment.exists({
-      booking: booking._id,
-      environment: "test",
-      status: "success",
-    });
-
-    if (successfulPayment) {
-      return res.status(409).json({
-        success: false,
-        message: "Test payment already completed.",
-      });
-    }
-
-    const existingPayment = await Payment.findOne({
-      booking: booking._id,
-      environment: "test",
-      status: {
-        $in: ["created", "initialized", "pending"],
-      },
-    }).lean();
-
-    if (existingPayment) {
-      const lockTokenMatches =
-        !existingPayment.checkoutLockToken ||
-        existingPayment.checkoutLockToken === activeLock.lockToken;
-
-      if (
-        lockTokenMatches &&
-        existingPayment.authorizationUrl &&
-        ["initialized", "pending"].includes(
-          existingPayment.status
-        )
-      ) {
-        return res.status(200).json({
-          success: true,
-          reused: true,
-          payment: {
-            reference: existingPayment.reference,
-            amountKobo: existingPayment.amountKobo,
-            currency: "NGN",
-            authorizationUrl:
-              existingPayment.authorizationUrl,
-            environment: "test",
-            status: existingPayment.status,
-          },
-          realCheckoutAuthorized: false,
-        });
-      }
-
-      return res.status(409).json({
-        success: false,
-        message:
-          "An existing payment attempt requires reconciliation.",
-        reference: existingPayment.reference,
-      });
-    }
-
     const reference = `scouch-test-${randomUUID()}`;
+    const reservationSession = await mongoose.startSession();
+    let reservationOutcome;
 
-    // Reserve our local payment attempt before
-    // contacting Paystack, bound to the exact active checkout lock attempt.
-    const payment = await Payment.create({
-      booking: booking._id,
-      customer: user._id,
-      checkoutLock: activeLock._id,
-      checkoutLockToken: activeLock.lockToken ?? null,
-      reference,
-      amountKobo,
-      currency: "NGN",
-      provider: "paystack",
-      environment: "test",
-      status: "created",
-      settlementStatus: "unsettled",
-      reconciliationStatus: "none",
-    });
+    try {
+      reservationOutcome = await reservationSession.withTransaction(async () => {
+        const txnNow = new Date();
+
+        const currentBooking = await Booking.findOne({
+          _id: booking._id,
+          customer: user._id,
+        })
+          .select("status paymentStatus rentalPeriod")
+          .session(reservationSession)
+          .lean();
+
+        if (
+          !currentBooking ||
+          currentBooking.status !== "awaiting_payment" ||
+          !["unpaid", "pending", "failed"].includes(currentBooking.paymentStatus)
+        ) {
+          return {
+            statusCode: 409,
+            body: {
+              success: false,
+              message:
+                "Booking is no longer awaiting payment.",
+            },
+          };
+        }
+
+        if (
+          !(currentBooking.rentalPeriod?.pickupAt instanceof Date) ||
+          currentBooking.rentalPeriod.pickupAt <= txnNow
+        ) {
+          return {
+            statusCode: 409,
+            body: {
+              success: false,
+              message: "Rental pickup date must be in the future.",
+            },
+          };
+        }
+
+        // Do not issue another test charge after success.
+        const successfulPayment = await Payment.exists({
+          booking: booking._id,
+          environment: "test",
+          status: "success",
+        }).session(reservationSession);
+
+        if (successfulPayment) {
+          return {
+            statusCode: 409,
+            body: {
+              success: false,
+              message: "Test payment already completed.",
+            },
+          };
+        }
+
+        const existingPayment = await Payment.findOne({
+          booking: booking._id,
+          environment: "test",
+          status: {
+            $in: UNRESOLVED_PAYMENT_STATUSES,
+          },
+        })
+          .session(reservationSession)
+          .lean();
+
+        const currentLock = await CheckoutLock.findOne({
+          _id: activeLock._id,
+          booking: booking._id,
+          customer: user._id,
+          status: "active",
+          expiresAt: { $gt: txnNow },
+        })
+          .select("_id lockToken expiresAt")
+          .session(reservationSession)
+          .lean();
+
+        if (existingPayment) {
+          const lockTokenMatches =
+            currentLock &&
+            (!existingPayment.checkoutLockToken ||
+              existingPayment.checkoutLockToken === currentLock.lockToken);
+
+          if (
+            lockTokenMatches &&
+            existingPayment.authorizationUrl &&
+            ["initialized", "pending"].includes(existingPayment.status)
+          ) {
+            return {
+              statusCode: 200,
+              body: {
+                success: true,
+                reused: true,
+                payment: {
+                  reference: existingPayment.reference,
+                  amountKobo: existingPayment.amountKobo,
+                  currency: "NGN",
+                  authorizationUrl: existingPayment.authorizationUrl,
+                  environment: "test",
+                  status: existingPayment.status,
+                },
+                realCheckoutAuthorized: false,
+              },
+            };
+          }
+
+          return {
+            statusCode: 409,
+            body: {
+              success: false,
+              message:
+                "An existing payment attempt requires reconciliation.",
+              reference: existingPayment.reference,
+            },
+          };
+        }
+
+        if (!currentLock) {
+          return {
+            statusCode: 409,
+            body: {
+              success: false,
+              message:
+                "An active checkout lock is required before initializing test payment.",
+            },
+          };
+        }
+
+        // Serialize against concurrent cancel/release transactions by claiming
+        // both the Booking paymentStatus and the active CheckoutLock document.
+        const claimedBooking = await Booking.findOneAndUpdate(
+          {
+            _id: booking._id,
+            customer: user._id,
+            status: "awaiting_payment",
+            paymentStatus: { $in: ["unpaid", "failed"] },
+          },
+          {
+            $set: { paymentStatus: "pending" },
+          },
+          {
+            session: reservationSession,
+            returnDocument: "after",
+            runValidators: true,
+          },
+        ).lean();
+
+        if (!claimedBooking) {
+          return {
+            statusCode: 409,
+            body: {
+              success: false,
+              message:
+                "Booking payment state changed concurrently. Refresh and try again.",
+            },
+          };
+        }
+
+        const touchedLock = await CheckoutLock.findOneAndUpdate(
+          {
+            _id: currentLock._id,
+            booking: booking._id,
+            customer: user._id,
+            status: "active",
+            expiresAt: { $gt: txnNow },
+          },
+          {
+            $set: { updatedAt: txnNow },
+          },
+          {
+            session: reservationSession,
+            returnDocument: "after",
+          },
+        ).lean();
+
+        if (!touchedLock) {
+          return {
+            statusCode: 409,
+            body: {
+              success: false,
+              message:
+                "Checkout lock is no longer active.",
+            },
+          };
+        }
+
+        const [createdPayment] = await Payment.create(
+          [
+            {
+              booking: booking._id,
+              customer: user._id,
+              checkoutLock: currentLock._id,
+              checkoutLockToken: currentLock.lockToken ?? null,
+              reference,
+              amountKobo,
+              currency: "NGN",
+              provider: "paystack",
+              environment: "test",
+              status: "created",
+              settlementStatus: "unsettled",
+              reconciliationStatus: "none",
+            },
+          ],
+          { session: reservationSession },
+        );
+
+        return { payment: createdPayment };
+      }, TRANSACTION_OPTIONS);
+    } finally {
+      await reservationSession.endSession();
+    }
+
+    if (reservationOutcome.statusCode) {
+      return res
+        .status(reservationOutcome.statusCode)
+        .json(reservationOutcome.body);
+    }
+
+    const payment = reservationOutcome.payment;
 
     let transaction;
 
@@ -610,16 +771,20 @@ export const getAdminTestPayments = async (req, res) => {
     const [payments, total] = await Promise.all([
       Payment.find(filter)
         .select(
-          "reference booking customer provider environment amountKobo currency status providerTransactionId checkoutLock settlementStatus settledAt reconciliationStatus reconciliationReason reconciliationRecordedAt reconciliationContext initializedAt verifiedAt paidAt createdAt"
+          "reference booking customer provider environment amountKobo currency status providerTransactionId checkoutLock settlementStatus settledAt reconciliationStatus reconciliationReason reconciliationRecordedAt reconciliationContext reconciliationAudit initializedAt verifiedAt paidAt createdAt"
         )
         .populate({
           path: "booking",
           select:
-            "vehicle rentalPeriod status verificationStatus paymentStatus confirmedAt reconciliationStatus reconciliationReason reconciliationRecordedAt",
+            "vehicle rentalPeriod pricing status verificationStatus paymentStatus confirmedAt startedAt completedAt reconciliationStatus reconciliationReason reconciliationRecordedAt",
+          populate: {
+            path: "vehicle",
+            select: "brand model year category isActive operationalStatus",
+          },
         })
         .populate({
           path: "customer",
-          select: "firstName lastName email",
+          select: "firstName lastName email phone",
         })
         .sort(sort)
         .skip(skip)
@@ -635,10 +800,16 @@ export const getAdminTestPayments = async (req, res) => {
       payments: payments.map((payment) => ({
         reference: payment.reference,
         booking: payment.booking,
+        vehicle:
+          payment.booking?.vehicle &&
+          typeof payment.booking.vehicle === "object"
+            ? payment.booking.vehicle
+            : null,
         customer: payment.customer,
         provider: payment.provider,
         environment: payment.environment,
         amountKobo: payment.amountKobo,
+        amountNGN: Math.round(payment.amountKobo) / 100,
         currency: payment.currency,
         status: payment.status,
         providerTransactionId: payment.providerTransactionId ?? null,
@@ -651,6 +822,7 @@ export const getAdminTestPayments = async (req, res) => {
         reconciliationReason: payment.reconciliationReason || null,
         reconciliationRecordedAt: payment.reconciliationRecordedAt ?? null,
         reconciliationContext: payment.reconciliationContext ?? null,
+        reconciliationAudit: payment.reconciliationAudit ?? [],
         initializedAt: payment.initializedAt ?? null,
         verifiedAt: payment.verifiedAt ?? null,
         paidAt: payment.paidAt ?? null,
@@ -670,6 +842,113 @@ export const getAdminTestPayments = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Unable to retrieve admin test payments.",
+    });
+  }
+};
+
+// GET /api/payments/admin/test/:reference
+export const getAdminTestPaymentDetails = async (req, res) => {
+  const { reference } = req.params;
+
+  if (
+    typeof reference !== "string" ||
+    !/^[A-Za-z0-9.=-]{1,100}$/.test(reference)
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid payment reference.",
+    });
+  }
+
+  try {
+    const payment = await Payment.findOne({
+      reference,
+      provider: "paystack",
+      environment: "test",
+    })
+      .select(
+        "reference booking customer provider environment amountKobo currency status providerTransactionId checkoutLock settlementStatus settledAt reconciliationStatus reconciliationReason reconciliationRecordedAt reconciliationContext reconciliationAudit initializedAt verifiedAt paidAt createdAt"
+      )
+      .populate({
+        path: "booking",
+        select:
+          "vehicle rentalPeriod pricing status verificationStatus paymentStatus holdExpiresAt confirmedAt startedAt completedAt confirmedPaymentReference reconciliationStatus reconciliationReason reconciliationRecordedAt",
+        populate: {
+          path: "vehicle",
+          select: "brand model year category isActive operationalStatus",
+        },
+      })
+      .populate({
+        path: "customer",
+        select: "firstName lastName email phone",
+      })
+      .lean();
+
+    if (!payment) {
+      return res.status(404).json({
+        success: false,
+        message: "Payment not found.",
+      });
+    }
+
+    const bookingId = payment.booking?._id ?? payment.booking;
+    const lock = bookingId
+      ? await CheckoutLock.findOne({ booking: bookingId })
+          .select("_id status expiresAt releasedAt convertedAt")
+          .lean()
+      : null;
+
+    return res.status(200).json({
+      success: true,
+      message: "Admin test payment details retrieved successfully.",
+      payment: {
+        reference: payment.reference,
+        booking: payment.booking,
+        vehicle:
+          payment.booking?.vehicle &&
+          typeof payment.booking.vehicle === "object"
+            ? payment.booking.vehicle
+            : null,
+        customer: payment.customer,
+        provider: payment.provider,
+        environment: payment.environment,
+        amountKobo: payment.amountKobo,
+        amountNGN: Math.round(payment.amountKobo) / 100,
+        currency: payment.currency,
+        status: payment.status,
+        providerTransactionId: payment.providerTransactionId ?? null,
+        checkoutLockId: payment.checkoutLock
+          ? String(payment.checkoutLock)
+          : null,
+        settlementStatus: payment.settlementStatus ?? "unsettled",
+        settledAt: payment.settledAt ?? null,
+        reconciliationStatus: payment.reconciliationStatus ?? "none",
+        reconciliationReason: payment.reconciliationReason || null,
+        reconciliationRecordedAt: payment.reconciliationRecordedAt ?? null,
+        reconciliationContext: payment.reconciliationContext ?? null,
+        reconciliationAudit: payment.reconciliationAudit ?? [],
+        initializedAt: payment.initializedAt ?? null,
+        verifiedAt: payment.verifiedAt ?? null,
+        paidAt: payment.paidAt ?? null,
+        createdAt: payment.createdAt ?? null,
+      },
+      lock: lock
+        ? {
+            id: String(lock._id),
+            status: lock.status,
+            expiresAt: lock.expiresAt ?? null,
+            releasedAt: lock.releasedAt ?? null,
+            convertedAt: lock.convertedAt ?? null,
+          }
+        : null,
+      realCheckoutAuthorized: false,
+    });
+  } catch (error) {
+    console.error("Retrieve admin test payment details failed:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to retrieve admin test payment details.",
     });
   }
 };
@@ -698,12 +977,49 @@ export const reconcileAdminTestPayment = async (req, res) => {
     });
   }
 
-  // Never accept client-supplied payment outcomes.
-  if (req.body && Object.keys(req.body).length > 0) {
+  const body = req.body ?? {};
+  const bodyKeys = Object.keys(body);
+  const allowedBodyKeys = new Set(["action", "reason"]);
+
+  // Never accept client-supplied payment outcomes, amounts, or statuses.
+  if (bodyKeys.some((key) => !allowedBodyKeys.has(key))) {
     return res.status(400).json({
       success: false,
-      message: "This endpoint requires an empty body.",
+      message: "Unsupported fields in reconciliation request.",
     });
+  }
+
+  let action = "confirm_reservation";
+  let reason = "Admin reconciliation check";
+
+  if (bodyKeys.length > 0) {
+    if (body.action !== undefined) {
+      if (
+        typeof body.action !== "string" ||
+        !["confirm_reservation", "preserve_unresolved"].includes(body.action)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "Invalid reconciliation action. Use confirm_reservation or preserve_unresolved.",
+        });
+      }
+
+      action = body.action;
+    }
+
+    if (
+      typeof body.reason !== "string" ||
+      !body.reason.trim() ||
+      body.reason.trim().length > 500
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "A reconciliation reason of 1 to 500 characters is required.",
+      });
+    }
+
+    reason = body.reason.trim();
   }
 
   if (!process.env.PAYSTACK_SECRET_KEY?.startsWith("sk_test_")) {
@@ -714,7 +1030,33 @@ export const reconcileAdminTestPayment = async (req, res) => {
   }
 
   try {
-    const result = await verifyAndSettleTestPayment({ reference });
+    const result = await reconcilePaymentAsAdmin({
+      reference,
+      adminId: req.user._id,
+      action,
+      reason,
+    });
+
+    if (result.conflictBlockedConfirmation) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "Cannot confirm reservation because confirmation would conflict with vehicle availability or an existing booking.",
+        outcome: result.outcome,
+        idempotent: result.idempotent,
+        payment: result.payment,
+        booking: result.booking,
+        lock: result.lock,
+        bookingUpdated: result.bookingUpdated,
+        bookingConfirmed: result.bookingConfirmed,
+        lockConverted: result.lockConverted,
+        lockReleased: result.lockReleased,
+        reconciliationRequired: result.reconciliationRequired,
+        reconciliationReason: result.reconciliationReason,
+        auditEntry: result.auditEntry ?? null,
+        realCheckoutAuthorized: false,
+      });
+    }
 
     return res.status(200).json({
       success: true,
@@ -729,6 +1071,7 @@ export const reconcileAdminTestPayment = async (req, res) => {
       lockReleased: result.lockReleased,
       reconciliationRequired: result.reconciliationRequired,
       reconciliationReason: result.reconciliationReason,
+      auditEntry: result.auditEntry ?? null,
       realCheckoutAuthorized: false,
     });
   } catch (error) {

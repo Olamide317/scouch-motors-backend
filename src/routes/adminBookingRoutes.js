@@ -5,6 +5,8 @@ import {
   approveBooking,
   rejectBooking,
   cancelAdminBooking,
+  startBooking,
+  completeBooking,
 } from "../controllers/adminBookingController.js";
 
 import {
@@ -31,5 +33,11 @@ router.patch("/:id/reject", rejectBooking);
 
 // Cancel an unconfirmed booking without unresolved or completed payments
 router.patch("/:id/cancel", cancelAdminBooking);
+
+// Start a confirmed, paid rental (confirmed -> in_progress)
+router.patch("/:id/start", startBooking);
+
+// Complete an in-progress rental (in_progress -> completed)
+router.patch("/:id/complete", completeBooking);
 
 export default router;

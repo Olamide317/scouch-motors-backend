@@ -7,6 +7,7 @@ import {
   verifyTestPayment,
   getMyTestPayments,
   getAdminTestPayments,
+  getAdminTestPaymentDetails,
   reconcileAdminTestPayment,
 } from "../controllers/paymentController.js";
 
@@ -22,6 +23,8 @@ router.get("/test/my", getMyTestPayments);
 
 // Admin visibility & explicit authoritative reconciliation (no refund processing).
 router.get("/admin/test", authorize("admin"), getAdminTestPayments);
+
+router.get("/admin/test/:reference", authorize("admin"), getAdminTestPaymentDetails);
 
 router.post(
   "/admin/test/:reference/reconcile",

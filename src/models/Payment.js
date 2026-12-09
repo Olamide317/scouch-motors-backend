@@ -2,6 +2,64 @@ import mongoose from "mongoose";
 
 const { Schema } = mongoose;
 
+const reconciliationAuditSchema = new Schema(
+  {
+    admin: {
+      type: Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+    },
+    action: {
+      type: String,
+      enum: ["confirm_reservation", "preserve_unresolved", "verify_status"],
+      required: true,
+    },
+    reason: {
+      type: String,
+      trim: true,
+      maxlength: 500,
+      default: "",
+    },
+    outcome: {
+      type: String,
+      enum: [
+        "confirmed",
+        "preserved_unresolved",
+        "pending",
+        "failed",
+        "abandoned",
+      ],
+      required: true,
+    },
+    conflictReason: {
+      type: String,
+      trim: true,
+      maxlength: 200,
+      default: null,
+    },
+    previousSettlementStatus: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    previousBookingStatus: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    resultingBookingStatus: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    recordedAt: {
+      type: Date,
+      required: true,
+    },
+  },
+  { _id: false },
+);
+
 const paymentSchema = new Schema(
   {
     // Booking associated with this transaction.
@@ -183,6 +241,11 @@ const paymentSchema = new Schema(
         { _id: false },
       ),
       default: null,
+    },
+
+    reconciliationAudit: {
+      type: [reconciliationAuditSchema],
+      default: [],
     },
   },
   {

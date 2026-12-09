@@ -1397,6 +1397,7 @@ test("initializeTestPayment binds Payment to active checkoutLock/lockToken and r
       // A. Existing "created" payment -> 409 requiring reconciliation (returns reference)
       await withStubs(
         [
+          [mongoose, "startSession", async () => fakeMongoSession()],
           [Booking, "findOne", () => makeQuery(state.booking)],
           [CheckoutLock, "findOne", () => makeQuery(state.lock)],
           [Payment, "init", async () => {}],
@@ -1416,6 +1417,7 @@ test("initializeTestPayment binds Payment to active checkoutLock/lockToken and r
       // B. Existing open payment with different lockToken -> 409 requiring reconciliation
       await withStubs(
         [
+          [mongoose, "startSession", async () => fakeMongoSession()],
           [Booking, "findOne", () => makeQuery(state.booking)],
           [CheckoutLock, "findOne", () => makeQuery(state.lock)],
           [Payment, "exists", () => makeQuery(null)],
@@ -1452,16 +1454,28 @@ test("initializeTestPayment binds Payment to active checkoutLock/lockToken and r
       try {
         await withStubs(
           [
+            [mongoose, "startSession", async () => fakeMongoSession()],
             [Booking, "findOne", () => makeQuery(state.booking)],
+            [
+              Booking,
+              "findOneAndUpdate",
+              () => makeQuery({ ...state.booking, paymentStatus: "pending" }),
+            ],
             [CheckoutLock, "findOne", () => makeQuery(state.lock)],
+            [
+              CheckoutLock,
+              "findOneAndUpdate",
+              () => makeQuery({ ...state.lock, updatedAt: new Date() }),
+            ],
             [Payment, "exists", () => makeQuery(null)],
             [Payment, "findOne", () => makeQuery(null)],
             [
               Payment,
               "create",
-              async (doc) => {
-                createdDoc = { _id: oid(), ...doc };
-                return createdDoc;
+              async (docs) => {
+                const list = Array.isArray(docs) ? docs : [docs];
+                createdDoc = { _id: oid(), ...list[0] };
+                return Array.isArray(docs) ? [createdDoc] : createdDoc;
               },
             ],
             [Payment, "updateOne", async () => ({ modifiedCount: 1 })],

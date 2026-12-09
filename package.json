@@ -8,7 +8,10 @@
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
     "build": "node src/scripts/checkSyntax.js",
-    "lint": "node src/scripts/checkSyntax.js"
+    "lint": "eslint .",
+    "check:syntax": "node src/scripts/checkSyntax.js",
+    "test": "node --test src/tests/*.test.js src/modules/verification/tests/*.test.js testVerificationModels.js",
+    "test:pricing": "node testPricing.js"
   },
   "keywords": [
     "scouch-motors",
@@ -32,6 +35,9 @@
     "multer": "^2.5.0"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
     "nodemon": "^3.1.14"
   }
 }

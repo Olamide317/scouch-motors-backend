@@ -414,7 +414,7 @@ export const getMyBookings = async (req, res) => {
       Booking.find(filter)
 
         .select(
-          "vehicle rentalPeriod pickupLocation returnLocation pricing status verificationStatus paymentStatus holdExpiresAt confirmedAt paidAt confirmedPaymentReference reconciliationStatus rejectionReason cancelledAt cancellationReason createdAt updatedAt",
+          "vehicle rentalPeriod pickupLocation returnLocation pricing status verificationStatus paymentStatus holdExpiresAt confirmedAt startedAt completedAt paidAt confirmedPaymentReference reconciliationStatus rejectionReason cancelledAt cancellationReason createdAt updatedAt",
         )
 
         .populate({
@@ -469,7 +469,7 @@ export const getMyBookingById = async (req, res) => {
     })
 
       .select(
-        "vehicle rentalPeriod pickupLocation returnLocation pricing status verificationStatus paymentStatus holdExpiresAt confirmedAt paidAt confirmedPaymentReference reconciliationStatus rejectionReason cancelledAt cancellationReason createdAt updatedAt",
+        "vehicle rentalPeriod pickupLocation returnLocation pricing status verificationStatus paymentStatus holdExpiresAt confirmedAt startedAt completedAt paidAt confirmedPaymentReference reconciliationStatus rejectionReason cancelledAt cancellationReason createdAt updatedAt",
       )
 
       .populate({

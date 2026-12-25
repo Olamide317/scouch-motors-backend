@@ -32,7 +32,7 @@ const TRANSACTION_OPTIONS = {
 
 let paymentIndexesPromise = null;
 
-function ensurePaymentIndexes() {
+export function ensurePaymentIndexes() {
   if (!paymentIndexesPromise) {
     paymentIndexesPromise = Payment.init().catch((error) => {
       paymentIndexesPromise = null;
@@ -719,7 +719,14 @@ export const getAdminTestPayments = async (req, res) => {
         });
       }
 
-      filter.reconciliationStatus = reconciliationStatus;
+      if (reconciliationStatus === "none") {
+        filter.$or = [
+          { reconciliationStatus: "none" },
+          { reconciliationStatus: { $exists: false } },
+        ];
+      } else {
+        filter.reconciliationStatus = reconciliationStatus;
+      }
     }
 
     if (status !== undefined) {

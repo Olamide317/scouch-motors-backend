@@ -87,7 +87,14 @@ export const getAdminBookings = async (req, res) => {
         });
       }
 
-      filter.reconciliationStatus = reconciliationStatus;
+      if (reconciliationStatus === "none") {
+        filter.$or = [
+          { reconciliationStatus: "none" },
+          { reconciliationStatus: { $exists: false } },
+        ];
+      } else {
+        filter.reconciliationStatus = reconciliationStatus;
+      }
     }
 
     const [bookings, total] = await Promise.all([

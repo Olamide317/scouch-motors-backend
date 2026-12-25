@@ -2,11 +2,13 @@ import Vehicle from "../models/Vehicle.js";
 import Booking from "../models/Booking.js";
 import AvailabilityBlock from "../models/AvailabilityBlock.js";
 import { findBlockingCheckoutConflict } from "./checkoutLockService.js";
+import { validateRentalDuration } from "./pricingService.js";
 
 export const checkVehicleAvailability = async ({
   vehicleId,
   pickupAt,
   returnAt,
+  pricingPolicy = null,
 }) => {
   // 1. Validate the vehicle ID
   if (typeof vehicleId !== "string" || !/^[a-fA-F0-9]{24}$/.test(vehicleId)) {
@@ -35,6 +37,15 @@ export const checkVehicleAvailability = async ({
 
   if (endDate <= startDate) {
     throw new RangeError("Return date must be after pickup date");
+  }
+
+  // 2b. Enforce configured rental duration limits when pricing policy is provided
+  if (pricingPolicy !== null && pricingPolicy !== undefined) {
+    validateRentalDuration({
+      pickupAt: startDate,
+      returnAt: endDate,
+      policy: pricingPolicy,
+    });
   }
 
   // 3. Find the vehicle

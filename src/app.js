@@ -6,6 +6,7 @@ import authRoutes from "./routes/authRoutes.js";
 import vehicleRoutes from "./routes/vehicleRoutes.js";
 import adminVehicleRoutes from "./routes/adminVehicleRoutes.js";
 import adminPricingRoutes from "./routes/adminPricingRoutes.js";
+import adminDashboardRoutes from "./routes/adminDashboardRoutes.js";
 import bookingRoutes from "./routes/bookingRoutes.js";
 import adminBookingRoutes from "./routes/adminBookingRoutes.js";
 import verificationRoutes from "./modules/verification/routes/verificationRoutes.js";
@@ -156,6 +157,8 @@ app.use("/api/vehicles", vehicleRoutes);
 app.use("/api/admin", adminVehicleRoutes);
 
 app.use("/api/admin/pricing-policy", adminPricingRoutes);
+
+app.use("/api/admin/dashboard", adminDashboardRoutes);
 
 app.use("/api/bookings", bookingRoutes);
 

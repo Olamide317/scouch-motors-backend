@@ -1,5 +1,6 @@
 import { StatusCodes } from "http-status-codes";
 
+import BusinessSettings from "../models/BusinessSettings.js";
 import {
   checkVehicleAvailability,
 } from "../services/availabilityService.js";
@@ -34,11 +35,21 @@ export const getVehicleAvailability = async (req, res) => {
       });
     }
 
+    // 2b. Load configured rental duration policy (falling back to schema defaults)
+    const settings = await BusinessSettings.findOne({
+      key: "primary",
+    });
+
+    const pricingPolicy =
+      settings?.pricingPolicy ??
+      new BusinessSettings({ key: "primary" }).pricingPolicy;
+
     // 3. Check availability using our reusable service
     const result = await checkVehicleAvailability({
       vehicleId: id,
       pickupAt,
       returnAt,
+      pricingPolicy,
     });
 
     // 4. Do not expose inactive vehicles publicly

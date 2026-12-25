@@ -1,8 +1,35 @@
+import mongoose from "mongoose";
 import { StatusCodes } from "http-status-codes";
 import Vehicle from "../models/Vehicle.js";
+import Booking from "../models/Booking.js";
+import { findBlockingCheckoutConflict } from "../services/checkoutLockService.js";
 
+const AVAILABILITY_TRANSACTION_OPTIONS = {
+  readPreference: "primary",
+  readConcern: { level: "snapshot" },
+  writeConcern: { w: "majority" },
+};
+
+class VehicleAvailabilityError extends Error {
+  constructor(message, statusCode = 409) {
+    super(message);
+    this.name = "VehicleAvailabilityError";
+    this.statusCode = statusCode;
+  }
+}
+
+// Create a new vehicle.
 export const createVehicle = async (req, res) => {
   try {
+    // Images must be uploaded through the dedicated image endpoint.
+    if (Object.hasOwn(req.body ?? {}, "images")) {
+      return res.status(StatusCodes.BAD_REQUEST).json({
+        success: false,
+        message:
+          "Create the vehicle first, then upload images through the dedicated image endpoint.",
+      });
+    }
+
     const {
       brand,
       model,
@@ -13,11 +40,12 @@ export const createVehicle = async (req, res) => {
       fuelType,
       seats,
       description,
-      images,
       pricing,
+      climateControl,
+      mileageKm,
     } = req.body ?? {};
 
-    // Validate basic string fields
+    // Validate required string fields.
     const requiredStrings = {
       brand,
       model,
@@ -28,8 +56,7 @@ export const createVehicle = async (req, res) => {
     };
 
     const invalidField = Object.entries(requiredStrings).find(
-      ([, value]) =>
-        typeof value !== "string" || !value.trim()
+      ([, value]) => typeof value !== "string" || !value.trim(),
     );
 
     if (invalidField) {
@@ -39,7 +66,7 @@ export const createVehicle = async (req, res) => {
       });
     }
 
-    // Validate numeric fields
+    // Validate numeric fields.
     if (
       !Number.isInteger(year) ||
       year < 1900 ||
@@ -52,14 +79,15 @@ export const createVehicle = async (req, res) => {
       });
     }
 
-    // Validate rental prices in whole NGN amounts
+    // Validate rental prices in whole NGN amounts.
     if (
       !pricing ||
       typeof pricing !== "object" ||
+      Array.isArray(pricing) ||
       ["daily", "weekly", "monthly"].some(
         (period) =>
           !Number.isSafeInteger(pricing[period]) ||
-          pricing[period] < 0
+          pricing[period] < 0,
       )
     ) {
       return res.status(StatusCodes.BAD_REQUEST).json({
@@ -68,18 +96,7 @@ export const createVehicle = async (req, res) => {
       });
     }
 
-    if (
-      images !== undefined &&
-      (!Array.isArray(images) ||
-        images.some((image) => typeof image !== "string"))
-    ) {
-      return res.status(StatusCodes.BAD_REQUEST).json({
-        success: false,
-        message: "Images must be an array of strings",
-      });
-    }
-
-    // Check registration number
+    // Check for an existing registration number.
     const existingVehicle = await Vehicle.findOne({
       registrationNumber: registrationNumber.trim().toUpperCase(),
     }).select("+registrationNumber");
@@ -88,6 +105,30 @@ export const createVehicle = async (req, res) => {
       return res.status(StatusCodes.CONFLICT).json({
         success: false,
         message: "A vehicle with this registration number already exists",
+      });
+    }
+
+    // Validate climate control.
+    if (
+      climateControl != null &&
+      !["A/C", "Automatic Climate Control", "None"].includes(
+        climateControl,
+      )
+    ) {
+      return res.status(StatusCodes.BAD_REQUEST).json({
+        success: false,
+        message: "Invalid climate control option",
+      });
+    }
+
+    // Validate mileage.
+    if (
+      mileageKm != null &&
+      (!Number.isSafeInteger(mileageKm) || mileageKm < 0)
+    ) {
+      return res.status(StatusCodes.BAD_REQUEST).json({
+        success: false,
+        message: "Mileage must be a non-negative whole number",
       });
     }
 
@@ -102,7 +143,14 @@ export const createVehicle = async (req, res) => {
       fuelType: fuelType.trim().toLowerCase(),
       seats,
       description,
-      images,
+      climateControl: climateControl ?? undefined,
+      mileageKm: mileageKm ?? undefined,
+
+      // New admin-created vehicles are demonstration listings.
+      // Keep them inactive until their details and images are ready.
+      isDemo: true,
+      isActive: false,
+
       pricing: {
         daily: pricing.daily,
         weekly: pricing.weekly,
@@ -111,7 +159,7 @@ export const createVehicle = async (req, res) => {
       },
     });
 
-    // Do not return internal registration details.
+    // Do not expose internal registration details.
     const vehicleData = vehicle.toObject();
     delete vehicleData.registrationNumber;
 
@@ -146,6 +194,7 @@ export const createVehicle = async (req, res) => {
   }
 };
 
+// Get publicly available vehicles.
 export const getVehicles = async (req, res) => {
   try {
     const {
@@ -156,7 +205,7 @@ export const getVehicles = async (req, res) => {
       limit = "12",
     } = req.query;
 
-    // Validate optional filters
+    // Validate optional filters.
     if (
       (brand !== undefined && typeof brand !== "string") ||
       (category !== undefined && typeof category !== "string")
@@ -167,7 +216,7 @@ export const getVehicles = async (req, res) => {
       });
     }
 
-    // Validate pagination values
+    // Validate pagination values.
     const isPositiveInteger = (value) =>
       /^\d+$/.test(String(value)) && Number(value) > 0;
 
@@ -187,7 +236,7 @@ export const getVehicles = async (req, res) => {
     const pageNumber = Number(page);
     const limitNumber = Number(limit);
 
-    // Only return publicly listed, operational vehicles
+    // Only return publicly listed, operational vehicles.
     const filter = {
       isActive: true,
       operationalStatus: "available",
@@ -259,11 +308,12 @@ export const getVehicles = async (req, res) => {
   }
 };
 
+// Get one publicly available vehicle.
 export const getVehicleById = async (req, res) => {
   try {
     const { id } = req.params;
 
-    // Validate MongoDB ObjectId format
+    // Validate MongoDB ObjectId format.
     if (!/^[a-fA-F0-9]{24}$/.test(id)) {
       return res.status(StatusCodes.BAD_REQUEST).json({
         success: false,
@@ -271,7 +321,7 @@ export const getVehicleById = async (req, res) => {
       });
     }
 
-    // Retrieve only a publicly available vehicle
+    // Retrieve only a publicly available vehicle.
     const vehicle = await Vehicle.findOne({
       _id: id,
       isActive: true,
@@ -301,12 +351,14 @@ export const getVehicleById = async (req, res) => {
   }
 };
 
+// Update approved vehicle information.
+// Images can only be changed through the dedicated image endpoints.
 export const updateVehicle = async (req, res) => {
   try {
     const { id } = req.params;
     const updates = req.body;
 
-    // Validate the MongoDB ID
+    // Validate the MongoDB ID.
     if (!/^[a-fA-F0-9]{24}$/.test(id)) {
       return res.status(StatusCodes.BAD_REQUEST).json({
         success: false,
@@ -314,19 +366,16 @@ export const updateVehicle = async (req, res) => {
       });
     }
 
-    // Ensure the request body is an object
-    if (
-      !updates ||
-      typeof updates !== "object" ||
-      Array.isArray(updates)
-    ) {
+    // Ensure the request body is an object.
+    if (!updates || typeof updates !== "object" || Array.isArray(updates)) {
       return res.status(StatusCodes.BAD_REQUEST).json({
         success: false,
         message: "Invalid update data",
       });
     }
 
-    // Only allow updates to these fields
+    // Only allow updates to these fields.
+    // Images are deliberately excluded.
     const allowedFields = [
       "brand",
       "model",
@@ -336,7 +385,8 @@ export const updateVehicle = async (req, res) => {
       "fuelType",
       "seats",
       "description",
-      "images",
+      "climateControl",
+      "mileageKm",
       "pricing",
     ];
 
@@ -344,9 +394,7 @@ export const updateVehicle = async (req, res) => {
 
     if (
       updateFields.length === 0 ||
-      updateFields.some(
-        (field) => !allowedFields.includes(field)
-      )
+      updateFields.some((field) => !allowedFields.includes(field))
     ) {
       return res.status(StatusCodes.BAD_REQUEST).json({
         success: false,
@@ -354,7 +402,7 @@ export const updateVehicle = async (req, res) => {
       });
     }
 
-    // Retrieve the existing vehicle
+    // Retrieve the existing vehicle.
     const vehicle = await Vehicle.findById(id);
 
     if (!vehicle) {
@@ -364,7 +412,7 @@ export const updateVehicle = async (req, res) => {
       });
     }
 
-    // Update approved fields
+    // Update approved fields.
     for (const field of updateFields) {
       if (field === "pricing") {
         const pricing = updates.pricing;
@@ -375,8 +423,7 @@ export const updateVehicle = async (req, res) => {
           Array.isArray(pricing) ||
           Object.keys(pricing).length === 0 ||
           Object.keys(pricing).some(
-            (key) =>
-              !["daily", "weekly", "monthly"].includes(key)
+            (key) => !["daily", "weekly", "monthly"].includes(key),
           )
         ) {
           return res.status(StatusCodes.BAD_REQUEST).json({
@@ -385,7 +432,7 @@ export const updateVehicle = async (req, res) => {
           });
         }
 
-        // Update only the supplied pricing periods
+        // Update only the supplied pricing periods.
         for (const period of Object.keys(pricing)) {
           if (
             !Number.isSafeInteger(pricing[period]) ||
@@ -399,31 +446,15 @@ export const updateVehicle = async (req, res) => {
 
           vehicle.pricing[period] = pricing[period];
         }
-      } else if (field === "images") {
-        if (
-          !Array.isArray(updates.images) ||
-          updates.images.some(
-            (image) =>
-              typeof image !== "string" ||
-              !/^https:\/\/\S+$/i.test(image)
-          )
-        ) {
-          return res.status(StatusCodes.BAD_REQUEST).json({
-            success: false,
-            message: "Images must contain HTTPS URLs",
-          });
-        }
-
-        vehicle.images = updates.images;
       } else {
         vehicle[field] = updates[field];
       }
     }
 
-    // Run Mongoose schema validation and save
+    // Run Mongoose schema validation and save.
     await vehicle.save();
 
-    // Exclude internal fields from the response
+    // Exclude internal fields from the response.
     const vehicleData = vehicle.toObject();
     delete vehicleData.registrationNumber;
     delete vehicleData.__v;
@@ -436,8 +467,7 @@ export const updateVehicle = async (req, res) => {
   } catch (error) {
     console.error("Update vehicle error:", error);
 
-    if (error.name === "ValidationError" ||
-        error.name === "CastError") {
+    if (error.name === "ValidationError" || error.name === "CastError") {
       return res.status(StatusCodes.BAD_REQUEST).json({
         success: false,
         message: "Invalid vehicle information",
@@ -451,11 +481,14 @@ export const updateVehicle = async (req, res) => {
   }
 };
 
+// Deactivate a vehicle listing.
 export const deactivateVehicle = async (req, res) => {
+  let session;
+
   try {
     const { id } = req.params;
 
-    // 1. Validate MongoDB ObjectId
+    // Validate MongoDB ObjectId.
     if (!/^[a-fA-F0-9]{24}$/.test(id)) {
       return res.status(StatusCodes.BAD_REQUEST).json({
         success: false,
@@ -463,57 +496,112 @@ export const deactivateVehicle = async (req, res) => {
       });
     }
 
-    // 2. Find the vehicle
-    const vehicle = await Vehicle.findById(id);
+    session = await mongoose.startSession();
 
-    if (!vehicle) {
-      return res.status(StatusCodes.NOT_FOUND).json({
-        success: false,
-        message: "Vehicle not found",
-      });
-    }
+    const result = await session.withTransaction(async () => {
+      // Bump availabilityRevision first on the active Vehicle document to
+      // serialize against concurrent checkout lock & availability-block txns.
+      const vehicle = await Vehicle.findOneAndUpdate(
+        { _id: id, isActive: true },
+        { $inc: { availabilityRevision: 1 } },
+        { session, returnDocument: "after" },
+      );
 
-    // 3. Check if the vehicle is already deactivated
-    if (!vehicle.isActive) {
+      if (!vehicle) {
+        const existing = await Vehicle.findById(id)
+          .select("isActive")
+          .session(session)
+          .lean();
+
+        if (!existing) {
+          throw new VehicleAvailabilityError("Vehicle not found", 404);
+        }
+
+        return { alreadyDeactivated: true };
+      }
+
+      const now = new Date();
+
+      const [lockConflict, activeBooking] = await Promise.all([
+        findBlockingCheckoutConflict({
+          vehicleId: id,
+          now,
+          session,
+        }),
+        Booking.exists({
+          vehicle: id,
+          status: { $in: ["confirmed", "in_progress"] },
+          "rentalPeriod.returnAt": { $gt: now },
+        }).session(session),
+      ]);
+
+      if (lockConflict.blocked) {
+        throw new VehicleAvailabilityError(
+          lockConflict.reason === "unresolved_payment_hold"
+            ? "Cannot deactivate vehicle while an unresolved payment hold exists"
+            : "Cannot deactivate vehicle while an active checkout lock exists",
+          409,
+        );
+      }
+
+      if (activeBooking) {
+        throw new VehicleAvailabilityError(
+          "Cannot deactivate vehicle with active or upcoming confirmed bookings",
+          409,
+        );
+      }
+
+      vehicle.isActive = false;
+      await vehicle.save({ session });
+
+      return { alreadyDeactivated: false, vehicle };
+    }, AVAILABILITY_TRANSACTION_OPTIONS);
+
+    if (result.alreadyDeactivated) {
       return res.status(StatusCodes.OK).json({
         success: true,
         message: "Vehicle is already deactivated",
       });
     }
 
-    // 4. Deactivate the vehicle
-    vehicle.isActive = false;
-
-    // 5. Save the change
-    await vehicle.save();
-
-    // 6. Return a safe response
     return res.status(StatusCodes.OK).json({
       success: true,
       message: "Vehicle deactivated successfully",
       vehicle: {
-        id: vehicle._id,
-        brand: vehicle.brand,
-        model: vehicle.model,
-        isActive: vehicle.isActive,
-        operationalStatus: vehicle.operationalStatus,
+        id: result.vehicle._id,
+        brand: result.vehicle.brand,
+        model: result.vehicle.model,
+        isActive: result.vehicle.isActive,
+        operationalStatus: result.vehicle.operationalStatus,
       },
     });
   } catch (error) {
+    if (error instanceof VehicleAvailabilityError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+
     console.error("Deactivate vehicle error:", error);
 
     return res.status(StatusCodes.INTERNAL_SERVER_ERROR).json({
       success: false,
       message: "Unable to deactivate vehicle",
     });
+  } finally {
+    if (session) {
+      await session.endSession();
+    }
   }
 };
 
+// Activate a vehicle listing.
 export const activateVehicle = async (req, res) => {
   try {
     const { id } = req.params;
 
-    // 1. Validate the MongoDB ObjectId
+    // Validate MongoDB ObjectId.
     if (!/^[a-fA-F0-9]{24}$/.test(id)) {
       return res.status(StatusCodes.BAD_REQUEST).json({
         success: false,
@@ -521,38 +609,63 @@ export const activateVehicle = async (req, res) => {
       });
     }
 
-    // 2. Find the vehicle, including inactive vehicles
-    const vehicle = await Vehicle.findById(id);
+    // Atomically activate only an inactive vehicle that has an image.
+    // This prevents a concurrent image removal from leaving an active
+    // listing without photos.
+    const vehicle = await Vehicle.findOneAndUpdate(
+      {
+        _id: id,
+        isActive: false,
+        "images.0": { $exists: true },
+      },
+      {
+        $set: { isActive: true },
+      },
+      {
+        returnDocument: "after",
+        runValidators: true,
+      },
+    );
 
     if (!vehicle) {
-      return res.status(StatusCodes.NOT_FOUND).json({
+      // Find the current state to identify why activation did not happen.
+      const currentVehicle = await Vehicle.findById(id);
+
+      if (!currentVehicle) {
+        return res.status(StatusCodes.NOT_FOUND).json({
+          success: false,
+          message: "Vehicle not found",
+        });
+      }
+
+      if (currentVehicle.isActive) {
+        return res.status(StatusCodes.OK).json({
+          success: true,
+          message: "Vehicle is already active",
+          vehicle: {
+            id: currentVehicle._id,
+            brand: currentVehicle.brand,
+            model: currentVehicle.model,
+            isActive: currentVehicle.isActive,
+            operationalStatus: currentVehicle.operationalStatus,
+          },
+        });
+      }
+
+      if (!currentVehicle.images || currentVehicle.images.length === 0) {
+        return res.status(StatusCodes.CONFLICT).json({
+          success: false,
+          message:
+            "Upload at least one vehicle image before activating this listing.",
+        });
+      }
+
+      return res.status(StatusCodes.CONFLICT).json({
         success: false,
-        message: "Vehicle not found",
+        message: "Vehicle details changed. Refresh and try again.",
       });
     }
 
-    // 3. Check whether the vehicle is already active
-    if (vehicle.isActive) {
-      return res.status(StatusCodes.OK).json({
-        success: true,
-        message: "Vehicle is already active",
-        vehicle: {
-          id: vehicle._id,
-          brand: vehicle.brand,
-          model: vehicle.model,
-          isActive: vehicle.isActive,
-          operationalStatus: vehicle.operationalStatus,
-        },
-      });
-    }
-
-    // 4. Activate the vehicle
-    vehicle.isActive = true;
-
-    // 5. Save the changes to MongoDB
-    await vehicle.save();
-
-    // 6. Return safe vehicle information
     return res.status(StatusCodes.OK).json({
       success: true,
       message: "Vehicle activated successfully",
@@ -574,12 +687,15 @@ export const activateVehicle = async (req, res) => {
   }
 };
 
+// Update a vehicle's operational status.
 export const updateVehicleStatus = async (req, res) => {
+  let session;
+
   try {
     const { id } = req.params;
     const { operationalStatus } = req.body ?? {};
 
-    // 1. Validate the vehicle ID
+    // Validate the vehicle ID.
     if (!/^[a-fA-F0-9]{24}$/.test(id)) {
       return res.status(StatusCodes.BAD_REQUEST).json({
         success: false,
@@ -587,7 +703,7 @@ export const updateVehicleStatus = async (req, res) => {
       });
     }
 
-    // 2. Validate the requested status
+    // Validate the requested status.
     const allowedStatuses = [
       "available",
       "maintenance",
@@ -605,7 +721,79 @@ export const updateVehicleStatus = async (req, res) => {
       });
     }
 
-    // 3. Find the vehicle
+    // Moving away from "available" must serialize with checkout locks
+    // and check for active checkout holds or ongoing/upcoming bookings.
+    if (operationalStatus !== "available") {
+      session = await mongoose.startSession();
+
+      const result = await session.withTransaction(async () => {
+        const vehicle = await Vehicle.findOneAndUpdate(
+          { _id: id },
+          { $inc: { availabilityRevision: 1 } },
+          { session, returnDocument: "after" },
+        );
+
+        if (!vehicle) {
+          throw new VehicleAvailabilityError("Vehicle not found", 404);
+        }
+
+        if (vehicle.operationalStatus === operationalStatus) {
+          return { unchanged: true, vehicle };
+        }
+
+        const now = new Date();
+
+        const [lockConflict, activeBooking] = await Promise.all([
+          findBlockingCheckoutConflict({
+            vehicleId: id,
+            now,
+            session,
+          }),
+          Booking.exists({
+            vehicle: id,
+            status: { $in: ["confirmed", "in_progress"] },
+            "rentalPeriod.returnAt": { $gt: now },
+          }).session(session),
+        ]);
+
+        if (lockConflict.blocked) {
+          throw new VehicleAvailabilityError(
+            lockConflict.reason === "unresolved_payment_hold"
+              ? "Cannot change vehicle status while an unresolved payment hold exists"
+              : "Cannot change vehicle status while an active checkout lock exists",
+            409,
+          );
+        }
+
+        if (activeBooking) {
+          throw new VehicleAvailabilityError(
+            "Cannot change vehicle status with active or upcoming confirmed bookings",
+            409,
+          );
+        }
+
+        vehicle.operationalStatus = operationalStatus;
+        await vehicle.save({ session });
+
+        return { unchanged: false, vehicle };
+      }, AVAILABILITY_TRANSACTION_OPTIONS);
+
+      return res.status(StatusCodes.OK).json({
+        success: true,
+        message: result.unchanged
+          ? "Vehicle already has this operational status"
+          : "Vehicle operational status updated successfully",
+        vehicle: {
+          id: result.vehicle._id,
+          brand: result.vehicle.brand,
+          model: result.vehicle.model,
+          isActive: result.vehicle.isActive,
+          operationalStatus: result.vehicle.operationalStatus,
+        },
+      });
+    }
+
+    // Restoring a vehicle to "available".
     const vehicle = await Vehicle.findById(id);
 
     if (!vehicle) {
@@ -615,7 +803,6 @@ export const updateVehicleStatus = async (req, res) => {
       });
     }
 
-    // 4. Check whether the status is already set
     if (vehicle.operationalStatus === operationalStatus) {
       return res.status(StatusCodes.OK).json({
         success: true,
@@ -630,13 +817,9 @@ export const updateVehicleStatus = async (req, res) => {
       });
     }
 
-    // 5. Update operational status
     vehicle.operationalStatus = operationalStatus;
-
-    // 6. Save to MongoDB
     await vehicle.save();
 
-    // 7. Return safe vehicle information
     return res.status(StatusCodes.OK).json({
       success: true,
       message: "Vehicle operational status updated successfully",
@@ -649,15 +832,27 @@ export const updateVehicleStatus = async (req, res) => {
       },
     });
   } catch (error) {
+    if (error instanceof VehicleAvailabilityError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
+
     console.error("Update vehicle status error:", error);
 
     return res.status(StatusCodes.INTERNAL_SERVER_ERROR).json({
       success: false,
       message: "Unable to update vehicle status",
     });
+  } finally {
+    if (session) {
+      await session.endSession();
+    }
   }
 };
 
+// Get every vehicle for the administrator inventory.
 export const getAdminVehicles = async (req, res) => {
   try {
     // Retrieve all vehicles regardless of activation

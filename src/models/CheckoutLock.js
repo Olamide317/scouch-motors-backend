@@ -66,6 +66,17 @@ const checkoutLockSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+
+    convertedAt: {
+      type: Date,
+      default: null,
+    },
+
+    convertedPaymentReference: {
+      type: String,
+      trim: true,
+      default: null,
+    },
   },
   {
     timestamps: true,

@@ -28,13 +28,38 @@ export const calculateRentalDays = (pickupAt, returnAt) => {
   return rentalDays;
 };
 
+export const validateRentalDuration = ({ pickupAt, returnAt, policy }) => {
+  const rentalDays = calculateRentalDays(pickupAt, returnAt);
+
+  const { minimumRentalDays, maximumRentalDays } = policy ?? {};
+
+  if (
+    ![minimumRentalDays, maximumRentalDays].every(Number.isSafeInteger) ||
+    minimumRentalDays < 1 ||
+    maximumRentalDays < minimumRentalDays
+  ) {
+    throw new Error("Invalid rental pricing policy");
+  }
+
+  if (
+    rentalDays < minimumRentalDays ||
+    rentalDays > maximumRentalDays
+  ) {
+    throw new RangeError(
+      `Rental duration must be between ${minimumRentalDays} and ${maximumRentalDays} days`
+    );
+  }
+
+  return rentalDays;
+};
+
 export const calculateBestRentalRate = ({
   pickupAt,
   returnAt,
   rates,
   policy,
 }) => {
-  const rentalDays = calculateRentalDays(pickupAt, returnAt);
+  calculateRentalDays(pickupAt, returnAt);
 
   const {
     minimumRentalDays,
@@ -61,14 +86,11 @@ export const calculateBestRentalRate = ({
     throw new Error("Invalid rental pricing policy");
   }
 
-  if (
-    rentalDays < minimumRentalDays ||
-    rentalDays > maximumRentalDays
-  ) {
-    throw new Error(
-      `Rental duration must be between ${minimumRentalDays} and ${maximumRentalDays} days`
-    );
-  }
+  const rentalDays = validateRentalDuration({
+    pickupAt,
+    returnAt,
+    policy,
+  });
 
   // Only whole, non-negative NGN amounts are supported.
   if (

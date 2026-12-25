@@ -7,8 +7,11 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
-    "build": "node -e \"import('./src/app.js').then(() => console.log('Build check passed: src/app.js loaded'))\"",
-    "lint": "find src -name '*.js' -exec sh -c 'for f; do node --check \"$f\" || exit 1; done' sh {} +"
+    "build": "node src/scripts/checkSyntax.js",
+    "lint": "eslint .",
+    "check:syntax": "node src/scripts/checkSyntax.js",
+    "test": "node --test src/tests/*.test.js src/modules/verification/tests/*.test.js testVerificationModels.js",
+    "test:pricing": "node testPricing.js"
   },
   "keywords": [
     "scouch-motors",
@@ -20,15 +23,21 @@
   "license": "ISC",
   "dependencies": {
     "bcryptjs": "^3.0.3",
+    "cloudinary": "^2.11.0",
     "cors": "^2.8.6",
     "dotenv": "^18.0.9",
     "express": "^5.3.0",
+    "express-rate-limit": "^8.7.4",
     "helmet": "^8.3.0",
     "http-status-codes": "^2.3.0",
     "jsonwebtoken": "^9.0.3",
-    "mongoose": "^9.11.4"
+    "mongoose": "^9.13.2",
+    "multer": "^2.5.0"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
     "nodemon": "^3.1.14"
   }
 }

@@ -7,7 +7,7 @@ const getOrCreateSettings = () => {
     { $setOnInsert: { key: "primary" } },
     {
       upsert: true,
-      new: true,
+      returnDocument: "after",
       setDefaultsOnInsert: true,
     }
   );

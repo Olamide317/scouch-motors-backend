@@ -1,12 +1,11 @@
 import bcrypt from "bcryptjs";
 import { StatusCodes } from "http-status-codes";
 import User from "../models/User.js";
-import jwt from "jsonwebtoken";
 import generateToken from "../utils/generateToken.js";
 
 export const registerUser = async (req, res) => {
   try {
-    const { firstName, lastName, email, phone, password } = req.body;
+    const { firstName, lastName, email, phone, password } = req.body ?? {};
 
     // 1. Validate required fields and types
     const fields = { firstName, lastName, email, phone, password };
@@ -68,10 +67,14 @@ export const registerUser = async (req, res) => {
       role: "customer",
     });
 
-    // 8. Return safe user information
+    // 8. Generate a token for the newly registered customer.
+    const token = generateToken(user);
+
+    // 9. Return the token and safe user information.
     return res.status(StatusCodes.CREATED).json({
       success: true,
       message: "Account registered successfully",
+      token,
       user: {
         id: user._id,
         firstName: user.firstName,
@@ -150,7 +153,10 @@ export const loginUser = async (req, res) => {
     }
 
     // 6. Check that the account is active
-    if (!user.isActive) {
+    if (
+      !user.isActive ||
+      (user.accountStatus && user.accountStatus !== "active")
+    ) {
       return res.status(StatusCodes.FORBIDDEN).json({
         success: false,
         message: "This account is currently unavailable",

@@ -1,0 +1,41 @@
+services:
+  - type: web
+    name: scouch-motors-api
+    runtime: node
+    plan: free
+    region: frankfurt
+    branch: main
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: staging
+      - key: TRUST_PROXY
+        value: "1"
+      - key: AI_STUDIO_PREVIEW
+        value: "false"
+      - key: ENABLE_VERIFICATION_SANDBOX_DEMO
+        value: "true"
+      - key: JWT_EXPIRES_IN
+        value: 12h
+      - key: MONGO_URI
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: CLIENT_URL
+        sync: false
+      - key: PAYSTACK_SECRET_KEY
+        sync: false
+      - key: PAYSTACK_TEST_CALLBACK_URL
+        sync: false
+      - key: PAYSTACK_TEST_CALLBACK_ALLOWLIST
+        sync: false
+      - key: NINJA_SANDBOX_SECRET_KEY
+        sync: false
+      - key: CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false
